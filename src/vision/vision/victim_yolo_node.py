@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from math import isfinite
 from time import monotonic
 from typing import Any
@@ -121,6 +122,7 @@ class VictimYoloNode(Node):
         if reliability_name not in reliability_map:
             raise ValueError(f"image_reliability must be 'best_effort' or 'reliable', got {params['image_reliability']!r}")
 
+        self._max_age_sec = float(params['max_age_sec'])
         self._process_period = 1.0 / max_hz
         self._max_depth_sync_dt = max_dt
         self._publish_cooldown = max(0.0, float(params['publish_cooldown_sec']))
@@ -133,6 +135,7 @@ class VictimYoloNode(Node):
             model_path = str(params['model_path'])
             if backend == 'auto' and not model_path:
                 backend = 'mock'
+                self.get_logger().error('No victim model configured: detection unavailable (mock only)')
             detector = YoloDetector(
                 model_path=model_path,
                 backend=backend,
@@ -156,6 +159,11 @@ class VictimYoloNode(Node):
             snapshot_max_width=int(params['snapshot_max_width']),
         )
 
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='victim-inference')
+        self._inference_future = None
+        self._filter_attempt_id = ''
+        self._last_processed_at: float | None = None
+        self._inference_error = ''
         self._latest_color: Image | None = None
         self._last_color_stamp: float | None = None
         self._depth_buffer: deque[tuple[Image, float]] = deque(maxlen=10)
@@ -176,6 +184,7 @@ class VictimYoloNode(Node):
         )
 
         self._obs_pub = self.create_publisher(String, str(params['observations_topic']), 10)
+        self._health_pub = self.create_publisher(String, '/vision/person_detector/status', 10)
         self._snap_pub = self.create_publisher(CompressedImage, str(params['victim_snapshot_topic']), 10)
 
         sensor_qos = QoSProfile(
@@ -199,7 +208,8 @@ class VictimYoloNode(Node):
                 RsExtrinsics, str(params['extrinsics_topic']), self._on_extrinsics, ext_qos
             )
 
-        self.create_timer(self._process_period, self._process_latest)
+        self.create_timer(min(self._process_period, 0.05), self._process_latest)
+        self.create_timer(0.5, self._publish_health)
         self.get_logger().info(
             f"Victim YOLO ({detector.backend}) ready: {params['color_topic']} + {params['depth_topic']} "
             f"-> {params['observations_topic']} & {params['victim_snapshot_topic']} (max {max_hz:g} Hz)"
@@ -209,7 +219,7 @@ class VictimYoloNode(Node):
         new_id = msg.data.strip()
         if new_id != self._attempt_id:
             self._attempt_id = new_id
-            self._pipeline.victim_filter.reset()
+            # Reset the temporal filter between worker jobs, never during inference.
             self._last_publish_at = -1e9
 
     def _on_color_info(self, msg: CameraInfo) -> None:
@@ -302,40 +312,83 @@ class VictimYoloNode(Node):
             )
             return None
 
+    def _publish_health(self) -> None:
+        if self._pipeline.detector.backend == 'mock' or self._inference_error:
+            status = 'unavailable'
+        elif self._last_processed_at is None or monotonic() - self._last_processed_at > self._max_age_sec:
+            status = 'no_fresh_frames'
+        else:
+            status = 'ready'
+        self._health_pub.publish(String(data=status))
+
+    def _fresh_stamp(self, stamp_sec: float) -> bool:
+        age = self.get_clock().now().nanoseconds * 1e-9 - stamp_sec
+        return stamp_sec > 0 and -0.1 <= age <= self._max_age_sec
+
     def _process_latest(self) -> None:
+        """Drain completed inference and submit only the newest camera frame."""
+        if self._inference_future is not None:
+            if not self._inference_future.done():
+                return
+            future, self._inference_future = self._inference_future, None
+            color_msg, attempt_id, received_at = self._inference_metadata
+            try:
+                processed = future.result()
+                self._inference_error = ''
+            except Exception as exc:
+                self._inference_error = str(exc) or type(exc).__name__
+                self._pipeline.victim_filter.reset()
+                self.get_logger().error(f'Victim inference failed: {exc}', throttle_duration_sec=5.0)
+                processed = None
+            if (processed is not None and attempt_id == self._attempt_id
+                    and monotonic() - received_at <= self._max_age_sec
+                    and self._fresh_stamp(_stamp_to_sec(color_msg.header.stamp))):
+                self._last_processed_at = monotonic()
+                bgr, result = processed
+                self._publish_result(color_msg, bgr, result, attempt_id)
+            else:
+                self._pipeline.victim_filter.reset()
+
         now = monotonic()
         if now < self._next_process_at or self._latest_color is None:
             return
-
-        color_msg = self._latest_color
-        self._latest_color = None
+        color_msg, self._latest_color = self._latest_color, None
         stamp_sec = _stamp_to_sec(color_msg.header.stamp)
-        if stamp_sec > 0.0 and self._last_color_stamp is not None and stamp_sec == self._last_color_stamp:
+        if not self._fresh_stamp(stamp_sec) or stamp_sec == self._last_color_stamp:
             return
         self._last_color_stamp = stamp_sec
         self._next_process_at = now + self._process_period
-
         if self._color_info is None:
             self.get_logger().warning('Waiting for color CameraInfo...', throttle_duration_sec=5.0)
             return
+        if self._filter_attempt_id != self._attempt_id:
+            self._pipeline.victim_filter.reset()
+            self._filter_attempt_id = self._attempt_id
+        self._inference_metadata = color_msg, self._attempt_id, now
+        self._inference_future = self._executor.submit(
+            self._infer_frame, color_msg, tuple(self._depth_buffer),
+            self._color_info, self._depth_info, now)
 
+    def _infer_frame(self, color_msg, depth_buffer, color_info, depth_info, now):
+        """Worker owns the pipeline; no ROS publications or mission-state mutations."""
+        stamp_sec = _stamp_to_sec(color_msg.header.stamp)
         try:
             bgr = image_to_bgr(
                 color_msg.data, color_msg.width, color_msg.height, color_msg.step, color_msg.encoding
             )
         except ValueError as exc:
             self.get_logger().warning(f'Color frame skipped: {exc}', throttle_duration_sec=5.0)
-            return
+            return None
 
-        depth_msg = select_matching_depth(self._depth_buffer, stamp_sec, self._max_depth_sync_dt)
+        depth_msg = select_matching_depth(depth_buffer, stamp_sec, self._max_depth_sync_dt)
         depth_arr: np.ndarray | None = None
         extrinsics: Extrinsics | None = None
-        if depth_msg is not None and self._depth_info is not None:
+        if depth_msg is not None and depth_info is not None:
             extrinsics = self._resolve_extrinsics(
                 color_msg.header.frame_id, depth_msg.header.frame_id, color_msg.header.stamp
             )
             if extrinsics is None:
-                return
+                return None
             try:
                 depth_arr = depth_to_array(
                     depth_msg.data,
@@ -348,14 +401,14 @@ class VictimYoloNode(Node):
             except ValueError as exc:
                 self.get_logger().warning(f'Depth frame skipped: {exc}', throttle_duration_sec=5.0)
 
-        if depth_msg is None or depth_arr is None or self._depth_info is None or extrinsics is None:
+        if depth_msg is None or depth_arr is None or depth_info is None or extrinsics is None:
             self.get_logger().debug('No synchronized depth/intrinsics/extrinsics for current color frame')
 
         result = self._pipeline.process_frame(
             bgr,
             depth_arr,
-            self._color_info,
-            self._depth_info,
+            color_info,
+            depth_info,
             extrinsics,
             stamp_sec=stamp_sec,
             monotonic_sec=now,
@@ -364,42 +417,41 @@ class VictimYoloNode(Node):
             ),
         )
 
+        return bgr, result
+
+    def _publish_result(self, color_msg, bgr, result, attempt_id: str) -> None:
         map_xyz = result.confirmed_map_xyz
         if map_xyz is None or result.best_victim is None:
             return
-
-        if (
-            self._attempt_id == self._last_publish_attempt
-            and (now - self._last_publish_at) < self._publish_cooldown
-        ):
+        now = monotonic()
+        if (attempt_id == self._last_publish_attempt
+                and now - self._last_publish_at < self._publish_cooldown):
             return
-
         try:
-            outputs = self._pipeline.build_outputs(bgr, result, attempt_id=self._attempt_id)
+            outputs = self._pipeline.build_outputs(bgr, result, attempt_id=attempt_id)
         except ValueError as exc:
             self.get_logger().warning(f'Victim evidence skipped: {exc}', throttle_duration_sec=5.0)
             return
-
         snapshot = CompressedImage()
         snapshot.header = color_msg.header
         snapshot.format = 'jpeg'
         snapshot.data.frombytes(outputs.jpeg_bytes)
         self._snap_pub.publish(snapshot)
-
         if outputs.observation_json is not None:
             self._obs_pub.publish(String(data=outputs.observation_json))
             self.get_logger().info(
                 f'CONFIRMED victim map=({map_xyz[0]:.2f}, {map_xyz[1]:.2f}, {map_xyz[2]:.2f}) '
-                f'conf={result.best_victim.confidence:.2f} attempt={self._attempt_id}'
-            )
+                f'conf={result.best_victim.confidence:.2f} attempt={attempt_id}')
         else:
             self.get_logger().warning(
-                'CONFIRMED victim in map, but /mission/attempt_id is empty: skipped /vision/observations',
-                throttle_duration_sec=5.0,
-            )
+                'CONFIRMED victim but /mission/attempt_id is empty; observation skipped',
+                throttle_duration_sec=5.0)
+        self._last_publish_at, self._last_publish_attempt = now, attempt_id
 
-        self._last_publish_at = now
-        self._last_publish_attempt = self._attempt_id
+    def destroy_node(self):
+        # Workers never publish; wait before destroying the TF buffer/node they read.
+        self._executor.shutdown(wait=True, cancel_futures=True)
+        return super().destroy_node()
 
 
 def main(args: Any = None) -> None:

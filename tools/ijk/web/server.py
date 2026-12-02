@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import signal
+import subprocess
 import sys
 import time
 import webbrowser
@@ -24,6 +25,7 @@ from tools.ijk.runner import Runner
 from tools.ijk.web.ros_bridge import Bridge
 from tools.ijk.web.services import ControlServices
 from tools.ijk.web.navigation import Navigation
+from tools.ijk.web.camera_capture import CameraCapture
 
 ROOT = Path(__file__).resolve().parents[3]
 STATIC = Path(__file__).parent / 'static'
@@ -41,6 +43,7 @@ class ControlCenterServer(ControlServices):
         self.process_state = 'idle'
         self.last_error = None
         self.maps = MapCatalog(ROOT / 'src/nav2/maps')
+        self.camera_capture = CameraCapture(config, robot_ip)
         self.jobs = {}
         self.maintenance_job = None
         self.process_job = None
@@ -71,6 +74,8 @@ class ControlCenterServer(ControlServices):
             web.get('/api/maps/{map_id}/preview', self.map_preview),
             web.post('/api/maps/save', self.save_map),
             web.get('/api/jobs/{job_id}', self.get_job),
+            web.get('/api/camera/recording', self.camera_recording_status),
+            web.post('/api/camera/recording/{action:start|stop|photo}', self.camera_recording_action),
         ])
         self.app.add_routes(self.extra_routes)
         self.app.on_startup.append(self.on_startup)
@@ -150,6 +155,26 @@ class ControlCenterServer(ControlServices):
             'estopped': self.estopped, 'process_state': self.process_state,
             'active_options': self.active_options, 'last_error': self.last_error,
             'map_job': next((job for job in reversed(list(self.jobs.values())) if job.get('type','map_save')=='map_save'), None)})
+
+    async def camera_recording_status(self, request):
+        if self.mock or self.local or not self.robot_ip:
+            return web.json_response({'available': False, 'recording': False, 'file': None})
+        try:
+            return web.json_response({'available': True,
+                                      **await asyncio.to_thread(self.camera_capture.action, 'status')})
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+            raise web.HTTPServiceUnavailable(text=str(exc)) from exc
+
+    async def camera_recording_action(self, request):
+        if self.mock or self.local or not self.robot_ip:
+            raise web.HTTPConflict(text='Запись доступна только на подключённом роботе')
+        action = request.match_info['action']
+        try:
+            result = await asyncio.to_thread(self.camera_capture.action, action)
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+            raise web.HTTPServiceUnavailable(text=str(exc)) from exc
+        await self.log(f'Камера: {action}; файл на Orin: {result.get("file", "—")}')
+        return web.json_response(result)
 
     def command(self, parts):
         cmd = [sys.executable, '-u', str(ROOT / 'tools/ijk/cli.py')]

@@ -29,6 +29,7 @@ async function api(path,data={}) {
 async function get(path) { const response=await fetch(path); if (!response.ok) throw new Error(await response.text()); return response.json(); }
 let controlId=null, controlLeaseReady=false, manualDriveReason=null, pendingClaim=false;
 let state={}, catalog=[], requestBusy=false, saving=false, teleop, pointer=null, x=0,y=0, paused=false;
+let cameraState={available:false,recording:false}, cameraBusy=false;
 let watchedJob=null, handledJobs=new Set(settings.seenJob?[settings.seenJob]:[]);
 const wsUrl=path=>`${location.protocol==='https:'?'wss':'ws'}://${location.host}${path}`;
 function connectTeleop() {
@@ -170,6 +171,9 @@ function updateControls() {
   $('#mapping-save').hidden=state.active_profile!=='mapping';
   for(const selector of ['#quick-save','#save-map','#save-stop'])$(selector).disabled=busy||!!state.estopped;
   $('#discard-stop').disabled=busy;
+  $('#camera-video-start').disabled=cameraBusy||!cameraState.available||cameraState.recording;
+  $('#camera-video-stop').disabled=cameraBusy||!cameraState.available||!cameraState.recording;
+  $('#camera-photo').disabled=cameraBusy||!cameraState.available;
   $('#estop-alert').hidden=!state.estopped;
   const blocked=driveBlockReason();
   if(blocked&&pointer!==null)release();
@@ -177,6 +181,34 @@ function updateControls() {
   $$('[data-drive]').forEach(button=>button.disabled=!!blocked);
   $('#drive-status').textContent=blocked||(state.mock?'Симуляция: можно двигать стик, команды на оборудование не публикуются':state.active_profile==='mapping'?'Mapping работает. Можно рулить джойстиком и сохранять карту.':state.active_profile?'Отпустите стик для остановки.':'Для движения робота запустите Teleop или Mapping.');
 }
+function showCameraStatus(){
+  const label=$('#camera-recording-status');
+  if(!cameraState.available){label.textContent=cameraState.error||'Камера на Orin недоступна';updateControls();return;}
+  label.textContent=cameraState.recording?`Идёт запись: ${cameraState.file}`:
+    cameraState.file?`Запись остановлена: ${cameraState.file}`:'Запись не запущена';
+  updateControls();
+}
+async function refreshCamera(){
+  if(cameraBusy)return;
+  try{cameraState=await get('/api/camera/recording');}
+  catch(e){cameraState={available:false,recording:false,error:e.message};}
+  showCameraStatus();
+}
+async function cameraAction(action){
+  if(cameraBusy)return;
+  cameraBusy=true;updateControls();
+  try{
+    cameraState={available:true,...await api('/api/camera/recording/'+action)};
+    showCameraStatus();
+    notice(action==='photo'?`Фото сохранено на Orin: ${cameraState.file}`:
+      action==='start'?`Видеозапись начата: ${cameraState.file}`:`Видео сохранено на Orin: ${cameraState.file}`,'success');
+  }catch(e){notice(e.message);}
+  finally{cameraBusy=false;await refreshCamera();updateControls();}
+}
+$('#camera-video-start').onclick=()=>cameraAction('start');
+$('#camera-video-stop').onclick=()=>cameraAction('stop');
+$('#camera-photo').onclick=()=>cameraAction('photo');
+setInterval(refreshCamera,5000);
 function displayState() {
   $('#ip').textContent=`${state.robot_ip||'Не найден'} · ${state.ssh_online?'SSH доступен':'SSH недоступен'}`;
   $('#domain').textContent=`${state.ros_available?'Подключён':state.mock?'Mock':'Недоступен'} · ${state.domain_id??'—'}`;
@@ -305,6 +337,7 @@ $$('.tab').forEach(b=>b.onclick=()=>{
 $('#clear').onclick=()=>{$('#log').textContent='';};
 $('#pause').onclick=()=>{paused=!paused;$('#pause').textContent=paused?'Продолжить':'Пауза';};
 resetNames();showOptions();connectTeleop();connectLogs();loadMaps().catch(e=>notice(e.message));refreshLoop();
+refreshCamera();
 
 setInterval(()=>{
   if(controlId&&!document.hidden&&teleop?.readyState===WebSocket.OPEN)teleop.send(JSON.stringify({type:'heartbeat'}));

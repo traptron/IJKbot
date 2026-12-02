@@ -55,6 +55,25 @@ class WebControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.get('/static/app.js')).status, 200)
         self.assertEqual((await self.client.post('/api/estop', headers={'Origin': 'http://other.example'})).status, 403)
 
+    async def test_camera_capture_controls_and_mock_guard(self):
+        response = await self.client.get('/api/camera/recording')
+        self.assertEqual((await response.json())['available'], False)
+        self.assertEqual((await self.client.post('/api/camera/recording/start')).status, 409)
+        actions = []
+        self.center.mock = False
+        self.center.robot_ip = '127.0.0.1'
+        self.center.camera_capture.action = lambda action: (
+            actions.append(action) or {'recording': action == 'start', 'file': '/home/orin/ijkbot-datasets/test.mp4'}
+        )
+        try:
+            self.assertTrue((await (await self.client.get('/api/camera/recording')).json())['available'])
+            for action in ('start', 'photo', 'stop'):
+                response = await self.client.post('/api/camera/recording/' + action)
+                self.assertEqual(response.status, 200)
+            self.assertEqual(actions, ['status', 'start', 'photo', 'stop'])
+        finally:
+            self.center.mock = True
+
     async def test_motion_watchdog_and_estop_latch(self):
         ws = await self.control_socket()
         await ws.send_json({'type': 'twist', 'v': 9, 'w': -9})

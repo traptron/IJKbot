@@ -1,4 +1,12 @@
+network:
+  default_user: "orin"
+  domain_id: 174
+  known_hosts:
+    - "10.100.144.245"
+  remote_ws: "/home/orin/IJKbot"
 hardware:
+  camera:
+    type: "realsense"
   motors:
     wheel_diameter: 0.075
     wheel_separation: 0.225

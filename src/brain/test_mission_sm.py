@@ -449,8 +449,8 @@ class TestMissionStateMachine(unittest.TestCase):
         self.sm.set_task_description("Пострадавший у здания Стакан")
         self.sm.parse_task_with_llm()
         self.sm.waypoints_queue = [
-            Waypoint(x=1.2, y=1.2, name="Cell 1"),
-            Waypoint(x=2.0, y=1.2, name="Cell 2"),
+            Waypoint(x=1.2, y=0.4, cell=(1, 0), name="Cell 1"),
+            Waypoint(x=2.0, y=0.4, cell=(2, 0), name="Cell 2"),
         ]
         self.sm.start_mission()
         self.assertEqual(self.sm.current_waypoint_idx, 0)
@@ -458,7 +458,7 @@ class TestMissionStateMachine(unittest.TestCase):
 
         # Прибытие в первую ячейку
         self.sm.robot_x = 1.2
-        self.sm.robot_y = 1.2
+        self.sm.robot_y = 0.4
         self.sm.step(0.1)
         self.assertEqual(self.sm.state, MissionState.SEARCHING_VICTIM)
 
@@ -476,7 +476,7 @@ class TestMissionStateMachine(unittest.TestCase):
 
         # Прибытие во вторую ячейку и завершение 4 направлений без QR
         self.sm.robot_x = 2.0
-        self.sm.robot_y = 1.2
+        self.sm.robot_y = 0.4
         self.sm.step(0.1)
         self.assertEqual(self.sm.state, MissionState.SEARCHING_VICTIM)
         self.sm.spin_step = 3
@@ -950,6 +950,109 @@ class TestMissionStateMachine(unittest.TestCase):
         self.assertAlmostEqual(published_goal_poses[0].pose.position.x, 3.0)
         self.assertAlmostEqual(published_goal_poses[0].pose.position.y, 4.0)
 
+    def test_nav2_async_goal_serialization_waits_for_canceled_result(self):
+        """Проверка сериализации целей Nav2: новая цель ждёт _goal_result_callback отменённой."""
+        from types import SimpleNamespace
+        from brain.mission_sm import GoalStatus, MissionROSNode
+
+        sent_goals = []
+        response_callbacks = []
+        result_callbacks = []
+        cancel_callbacks = []
+        canceled_handles = []
+
+        class MockGoalHandle:
+            def __init__(self):
+                self.accepted = True
+
+            def cancel_goal_async(self):
+                canceled_handles.append(self)
+                cancel_future = SimpleNamespace(
+                    result=lambda: SimpleNamespace(goals_canceling=[self]),
+                    add_done_callback=lambda cb: cancel_callbacks.append((cb, cancel_future)),
+                )
+                return cancel_future
+
+            def get_result_async(self):
+                result_future = SimpleNamespace(
+                    add_done_callback=lambda cb: result_callbacks.append(cb),
+                )
+                return result_future
+
+        class MockActionClient:
+            def server_is_ready(self):
+                return True
+
+            def send_goal_async(self, goal):
+                sent_goals.append(goal)
+                future = SimpleNamespace(
+                    add_done_callback=lambda cb: response_callbacks.append(cb),
+                )
+                return future
+
+        wrapper = SimpleNamespace(
+            sm=self.sm,
+            node=SimpleNamespace(
+                get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(to_msg=lambda: None))
+            ),
+            goal_pub=SimpleNamespace(publish=lambda msg: None),
+            nav_action_client=MockActionClient(),
+            current_goal_handle=None,
+            goal_status=None,
+            _nav_goal_seq=0,
+            _nav_goal_pending=False,
+            _desired_goal=None,
+            _cancel_requested=False,
+            _canceling_goal=False,
+            cancel_nav_goal=lambda: MissionROSNode.cancel_nav_goal(wrapper),
+            _goal_response_callback=lambda f, s=None: MissionROSNode._goal_response_callback(wrapper, f, s),
+            _goal_result_callback=lambda f, s=None: MissionROSNode._goal_result_callback(wrapper, f, s),
+        )
+        self.sm.ros_node = wrapper
+        self.sm.state = MissionState.NAVIGATING_TO_LANDMARK
+
+        # 1. Отправка первой цели и её принятие сервером
+        MissionROSNode.send_nav_goal(wrapper, 1.0, 2.0, 0.0)
+        self.assertEqual(len(sent_goals), 1)
+        self.assertTrue(wrapper._nav_goal_pending)
+
+        handle_1 = MockGoalHandle()
+        response_callbacks[0](SimpleNamespace(result=lambda: handle_1))
+        self.assertIs(wrapper.current_goal_handle, handle_1)
+        self.assertFalse(wrapper._nav_goal_pending)
+        self.assertEqual(len(result_callbacks), 1)
+
+        # 2. Запрос новой цели при активном handle_1 с get_result_async -> только отмена, без отправки
+        MissionROSNode.send_nav_goal(wrapper, 2.8, 1.2, 0.5)
+        self.assertEqual(canceled_handles, [handle_1])
+        self.assertTrue(wrapper._canceling_goal)
+        self.assertEqual(wrapper._desired_goal, (2.8, 1.2, 0.5))
+        self.assertEqual(len(sent_goals), 1)
+
+        # Подтверждение отмены (cancel_goal_async) не должно отправлять вторую цель до _goal_result_callback
+        self.assertEqual(len(cancel_callbacks), 1)
+        cancel_cb, cancel_future = cancel_callbacks[0]
+        cancel_cb(cancel_future)
+        self.assertEqual(len(sent_goals), 1)
+
+        # 3. Терминальный результат отменённой цели запускает отправку отложенной цели
+        result_future_1 = SimpleNamespace(
+            result=lambda: SimpleNamespace(
+                status=GoalStatus.STATUS_CANCELED,
+                result=SimpleNamespace(error_code=0),
+            )
+        )
+        result_callbacks[0](result_future_1)
+
+        self.assertFalse(wrapper._canceling_goal)
+        self.assertFalse(wrapper._cancel_requested)
+        self.assertIsNone(wrapper.current_goal_handle)
+        self.assertIsNone(wrapper.goal_status)
+        self.assertIsNone(wrapper._desired_goal)
+        self.assertEqual(len(sent_goals), 2)
+        self.assertAlmostEqual(sent_goals[1].pose.pose.position.x, 2.8)
+        self.assertAlmostEqual(sent_goals[1].pose.pose.position.y, 1.2)
+
     def test_manual_cmd_vel_cancels_nav2_goal(self):
         """Проверка: ручные команды скорости send_cmd_vel отменяют активную цель Nav2."""
         from types import SimpleNamespace
@@ -1258,6 +1361,36 @@ class TestMissionStateMachine(unittest.TestCase):
         self.assertFalse(self.sm._check_reached_waypoint(wp))
         self.sm.ros_node.goal_status = 4
         self.assertTrue(self.sm._check_reached_waypoint(wp))
+
+    def test_person_detector_status_callback_updates_state_and_protocol(self):
+        """Проверка _person_detector_status_callback: обновление статуса и экспорт в протокол."""
+        from types import SimpleNamespace
+        from brain.mission_sm import MissionROSNode
+
+        wrapper = SimpleNamespace(sm=self.sm)
+        self.assertEqual(self.sm.person_detector_status, "unknown")
+        self.assertEqual(self.sm.export_protocol_dict()["person_detector_status"], "unknown")
+
+        initial_logs = len(self.sm.logs)
+        MissionROSNode._person_detector_status_callback(wrapper, SimpleNamespace(data="   "))
+        self.assertEqual(self.sm.person_detector_status, "unknown")
+        self.assertEqual(len(self.sm.logs), initial_logs)
+
+        MissionROSNode._person_detector_status_callback(wrapper, SimpleNamespace(data="initializing"))
+        self.assertEqual(self.sm.person_detector_status, "initializing")
+        self.assertEqual(self.sm.export_protocol_dict()["person_detector_status"], "initializing")
+        self.assertEqual(self.sm.logs[-1].category, "WARN")
+        self.assertIn("initializing", self.sm.logs[-1].message)
+
+        MissionROSNode._person_detector_status_callback(wrapper, SimpleNamespace(data=" ready "))
+        self.assertEqual(self.sm.person_detector_status, "ready")
+        self.assertEqual(self.sm.export_protocol_dict()["person_detector_status"], "ready")
+        self.assertEqual(self.sm.logs[-1].category, "VISION")
+        self.assertIn("ready", self.sm.logs[-1].message)
+
+        logs_before_repeat = len(self.sm.logs)
+        MissionROSNode._person_detector_status_callback(wrapper, SimpleNamespace(data="ready"))
+        self.assertEqual(len(self.sm.logs), logs_before_repeat)
 
 
 if __name__ == "__main__":

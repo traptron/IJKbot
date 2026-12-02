@@ -53,6 +53,16 @@ class Observation:
         return obs
 
 
+def _make_waypoint(sm: Any, x: float, y: float, yaw: float, cell: tuple[int, int], name: str) -> Any:
+    """Construct a Waypoint using the active waypoint class without circular top-level imports."""
+    if sm.current_waypoint is not None:
+        wp_cls = type(sm.current_waypoint)
+    else:
+        from brain.mission_sm import Waypoint
+        wp_cls = Waypoint
+    return wp_cls(x, y, yaw, cell, name)
+
+
 class Evacuation:
     """Pure orchestration owned by MissionStateMachine; ROS operations are asynchronous."""
 
@@ -105,8 +115,10 @@ class Evacuation:
         self.started = time.monotonic()
         if sm.ros_node and getattr(sm.ros_node, 'node', None):
             self.attempt_source_started = ros_time_seconds(sm.ros_node.node.get_clock().now())
-        self.home = type(sm.current_waypoint)(sm.robot_x, sm.robot_y, sm.robot_yaw,
-                                              (int(sm.robot_x / .8), int(sm.robot_y / .8)), 'start')
+        self.home = _make_waypoint(
+            sm, sm.robot_x, sm.robot_y, sm.robot_yaw,
+            (math.floor(sm.robot_x / .8), math.floor(sm.robot_y / .8)), 'start'
+        )
         sm.victim_found = sm.victim_detected = sm.qr_scanned = sm.evacuated_home = False
         sm.qr_code_data = sm.latest_qr_text = None
         sm.latest_qr_received_at = None
@@ -119,11 +131,15 @@ class Evacuation:
     def observe(self, data: dict, now: float) -> None:
         obs = Observation.parse(data, self.attempt_id, now)
         sm = self.sm
-        if sm.state.value != 'SEARCHING_VICTIM':
+        if sm.state.value not in ('SEARCHING_VICTIM', 'NAVIGATING_TO_LANDMARK'):
             return
         # Restrict observations to the selected landmark's inspection region.
-        points = sm.inspection_waypoints
-        if not points or min(math.hypot(obs.position[0]-p.x, obs.position[1]-p.y) for p in points) > 1.2:
+        target_id = getattr(sm.command_interpretation, 'target_landmark_id', None)
+        cell_size = float(self.map.get('cell_size_m', 0.8))
+        target_cells = self.map.get('objects', {}).get(target_id, {}).get('cells', []) if target_id else []
+        anchors = [(p.x, p.y) for p in (sm.inspection_waypoints or ())]
+        anchors.extend(((c[0] + 0.5) * cell_size, (c[1] + 0.5) * cell_size) for c in target_cells)
+        if not anchors or min(math.hypot(obs.position[0] - ax, obs.position[1] - ay) for ax, ay in anchors) > 1.2:
             return
         if obs.label != 'victim':
             self.observations[obs.label] = obs
@@ -136,6 +152,8 @@ class Evacuation:
         self.landmark_confirmed = True
         sm.victim_found = sm.victim_detected = True
         self.last_stage = 'VICTIM_FOUND'
+        sm._cancel_nav_goal()
+        sm.state = type(sm.state).SEARCHING_VICTIM
         sm._log('VISION', 'Фигурка подтверждена по кадру и глубине; проверка доступных ячеек')
         sm._publish_zero_velocity()
         self.request_paths()
@@ -147,7 +165,7 @@ class Evacuation:
         if sm.mock_mode:
             for x in range(5):
                 for y in range(5):
-                    if [x, y] not in self.map.get('blocked_cells', []):
+                    if [x, y] not in self.map.get('blocked_cells', []) and (x, y) not in sm.blocked_cells:
                         self.paths[x, y] = math.hypot(.4+.8*x-sm.robot_x, .4+.8*y-sm.robot_y)
             self.paths_at = time.monotonic()
         elif sm.ros_node:
@@ -159,14 +177,15 @@ class Evacuation:
             return
         vx, vy, _ = self.victim.position
         candidates = [cell for cell in self.paths
-                      if math.hypot(.4+.8*cell[0]-vx, .4+.8*cell[1]-vy) >= .32
+                      if cell not in sm.blocked_cells
+                      and math.hypot(.4+.8*cell[0]-vx, .4+.8*cell[1]-vy) >= .32
                       and (sm.mock_mode or sm.ros_node.navigation.free(.4+.8*cell[0], .4+.8*cell[1]))]
         if not candidates:
             return
         cell = min(candidates, key=lambda c: (round(math.hypot(.4+.8*c[0]-vx, .4+.8*c[1]-vy), 6), self.paths[c], c))
         self.selected_cell = cell
         x, y = .4+.8*cell[0], .4+.8*cell[1]
-        sm.current_waypoint = type(sm.current_waypoint)(x, y, math.atan2(vy-y, vx-x), cell, 'victim_approach')
+        sm.current_waypoint = _make_waypoint(sm, x, y, math.atan2(vy-y, vx-x), cell, 'victim_approach')
         sm._cancel_nav_goal()
         if (cell == (int(sm.robot_x/.8), int(sm.robot_y/.8)) and
                 math.hypot(sm.robot_x-vx, sm.robot_y-vy) >= .32 and
@@ -196,6 +215,13 @@ class Evacuation:
         self.clear_pre_read_qr()
         self.reason = reason
         sm._cancel_nav_goal()
+        if self.home is None:
+            hx = getattr(sm, 'initial_x', 0.4)
+            hy = getattr(sm, 'initial_y', 0.4)
+            hyaw = getattr(sm, 'initial_yaw', 0.0)
+            self.home = _make_waypoint(
+                sm, hx, hy, hyaw, (math.floor(hx / .8), math.floor(hy / .8)), 'start'
+            )
         sm.current_waypoint = self.home
         sm.state = type(sm.state).RETURNING_HOME
         self.stationary_since = None
@@ -343,7 +369,7 @@ class Evacuation:
         if sm.mock_mode and state in {'NAVIGATING_TO_LANDMARK', 'APPROACHING_VICTIM', 'RETURNING_HOME'}:
             sm._step_mock_kinematics(dt)
         if state == 'NAVIGATING_TO_LANDMARK':
-            if sm._check_reached_waypoint(sm.current_waypoint):
+            if sm._route_arrived():
                 sm.state = type(sm.state).SEARCHING_VICTIM
                 sm._cancel_nav_goal()
                 sm.spin_step, sm.spin_phase, sm.spin_timer = 0, 'ROTATE', 0.
@@ -358,7 +384,7 @@ class Evacuation:
             else:
                 sm._handle_spin_and_scan(dt)
         elif state == 'APPROACHING_VICTIM':
-            if sm._check_reached_waypoint(sm.current_waypoint):
+            if sm._route_arrived():
                 sm._cancel_nav_goal()
                 sm.state = type(sm.state).WAIT_5_SECONDS
                 self.stationary_since = None
@@ -413,7 +439,7 @@ class Evacuation:
             else:
                 sm._publish_zero_velocity()
         elif state == 'RETURNING_HOME':
-            if sm._check_reached_waypoint(self.home) and self.still():
+            if sm._route_arrived() and self.still():
                 sm.evacuated_home = True
                 self.finish()
         if sm.ros_node and getattr(sm.ros_node, 'goal_status', None) in (5, 6):

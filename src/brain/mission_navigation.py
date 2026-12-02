@@ -4,17 +4,28 @@ import math
 import time
 
 from nav_msgs.msg import OccupancyGrid
-from nav2_msgs.action import ComputePathToPose
+try:
+    from nav2_msgs.action import ComputePathToPose
+except ImportError:
+    ComputePathToPose = None
 from geometry_msgs.msg import PoseStamped
-from rclpy.action import ActionClient
+try:
+    from rclpy.action import ActionClient
+except ImportError:
+    ActionClient = None
 from rclpy.qos import qos_profile_sensor_data
+from brain.route_planner import costmap_blocked_cells
 
 
 class MissionNavigation:
     def __init__(self, wrapper):
         self.wrapper = wrapper
         self.node = wrapper.node
-        self.client = ActionClient(self.node, ComputePathToPose, '/compute_path_to_pose')
+        self.client = (
+            ActionClient(self.node, ComputePathToPose, '/compute_path_to_pose')
+            if ActionClient is not None and ComputePathToPose is not None
+            else None
+        )
         self.grid = None
         self.grid_time = 0.0
         self.generation = 0
@@ -28,9 +39,20 @@ class MissionNavigation:
 
     def on_grid(self, msg):
         with self.wrapper.sm.lock:
+            stamp = msg.header.stamp
+            age = self.node.get_clock().now().nanoseconds / 1e9 - stamp.sec - stamp.nanosec / 1e9
+            if not 0 <= age <= 2.0:
+                return
             self.grid, self.grid_time = msg, time.monotonic()
+            try:
+                cells = costmap_blocked_cells(msg, clearance=self.radius)
+                self.wrapper.sm.mark_blocked_cells(cells)
+            except (ValueError, TypeError) as exc:
+                self.wrapper.sm._log('WARN', f'Некорректная карта препятствий: {exc}')
 
     def free(self, x, y):
+        if (math.floor(x / .8), math.floor(y / .8)) in self.wrapper.sm.blocked_cells:
+            return False
         grid = self.grid
         if grid is None or time.monotonic()-self.grid_time > 2 or grid.header.frame_id != 'map':
             return False
@@ -52,7 +74,8 @@ class MissionNavigation:
         return True
 
     def path(self, x, y, callback):
-        if not self.client.server_is_ready():
+        if (self.client is None or ActionClient is None
+                or ComputePathToPose is None or not self.client.server_is_ready()):
             callback(None)
             return
         goal = ComputePathToPose.Goal()
@@ -103,7 +126,8 @@ class MissionNavigation:
                                         b.pose.position.y-a.pose.position.y)
                              for a, b in zip(poses, poses[1:]))
                 victim = self.wrapper.sm.evacuation.victim
-                safe = True
+                safe = all((math.floor(p.pose.position.x / .8), math.floor(p.pose.position.y / .8))
+                           not in self.wrapper.sm.blocked_cells for p in poses)
                 if victim:
                     vx, vy = victim.position[:2]
                     for a, b in zip(poses, poses[1:]):
@@ -131,6 +155,7 @@ class MissionNavigation:
         sm = self.wrapper.sm
         cells = [(x, y) for x in range(5) for y in range(5)
                  if [x, y] not in sm.evacuation.map.get('blocked_cells', [])
+                 and (x, y) not in sm.blocked_cells
                  and self.free(.4+.8*x, .4+.8*y)]
         paths = {}
 
