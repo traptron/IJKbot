@@ -54,14 +54,17 @@ class CameraCapture:
                        f'{target}:{REMOTE_DIR}/{script}'])
         self.deployed = True
 
-    def action(self, action: str) -> dict:
+    def action(self, action: str, dataset: str = 'evacuation') -> dict:
         if action not in ('start', 'stop', 'status', 'photo'):
             raise ValueError('Unknown camera action')
+        if dataset not in ('evacuation', 'ice_challenge'):
+            raise ValueError('Unknown dataset')
         self._deploy()
         command = (
             'source /opt/ros/jazzy/setup.bash; '
             f'export ROS_DOMAIN_ID={self.domain_id} ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST; '
             f'python3 ~/{REMOTE_DIR}/dataset_camera_control.py {action}'
+            + (f' --dataset {dataset}' if action == 'start' else '')
         )
         result = subprocess.run(
             ['ssh', *self._ssh_options(), self._target(), f'bash -lc {shlex.quote(command)}'],

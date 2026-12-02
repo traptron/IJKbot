@@ -184,7 +184,9 @@ function updateControls() {
 function showCameraStatus(){
   const label=$('#camera-recording-status');
   if(!cameraState.available){label.textContent=cameraState.error||'Камера на Orin недоступна';updateControls();return;}
-  label.textContent=cameraState.recording?`Идёт запись: ${cameraState.file}`:
+  label.textContent=cameraState.recording?(cameraState.streaming?
+    `Идёт запись на Orin (${cameraState.files?.length||1} частей): ${cameraState.file}`:
+    `Запись запущена, но кадры D435 сейчас не поступают; ожидаем восстановления потока: ${cameraState.file}`):
     cameraState.file?`Запись остановлена: ${cameraState.file}`:'Запись не запущена';
   updateControls();
 }
@@ -198,7 +200,8 @@ async function cameraAction(action){
   if(cameraBusy)return;
   cameraBusy=true;updateControls();
   try{
-    cameraState={available:true,...await api('/api/camera/recording/'+action)};
+    cameraState={available:true,...await api('/api/camera/recording/'+action,
+      action==='start'?{dataset:$('#camera-dataset').value}:{})};
     showCameraStatus();
     notice(action==='photo'?`Фото сохранено на Orin: ${cameraState.file}`:
       action==='start'?`Видеозапись начата: ${cameraState.file}`:`Видео сохранено на Orin: ${cameraState.file}`,'success');

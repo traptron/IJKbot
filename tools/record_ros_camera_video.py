@@ -17,12 +17,16 @@ from sensor_msgs.msg import CompressedImage
 
 
 class VideoRecorder(Node):
-    def __init__(self, topic: str, output: Path, fps: float) -> None:
+    def __init__(self, topic: str, output: Path, fps: float,
+                 segment_seconds: float) -> None:
         super().__init__('ijk_dataset_video_recorder')
         self.output = output
         self.fps = fps
+        self.segment_seconds = segment_seconds
         self.writer: cv2.VideoWriter | None = None
         self.frames = 0
+        self.segment = 0
+        self.segment_started_at: float | None = None
         self.first_frame_at: float | None = None
         self.last_frame_at: float | None = None
         qos = QoSProfile(depth=10)
@@ -36,24 +40,36 @@ class VideoRecorder(Node):
         if frame is None:
             self.get_logger().warning('Could not decode JPEG frame')
             return
+        now = time.monotonic()
+        if self.writer is not None and self.segment_started_at is not None and (
+                now - self.segment_started_at >= self.segment_seconds or
+                (self.last_frame_at is not None and now - self.last_frame_at > 5)):
+            self.close()
         if self.writer is None:
             height, width = frame.shape[:2]
             self.output.parent.mkdir(parents=True, exist_ok=True)
+            path = self.output if self.segment == 0 else self.output.with_name(
+                f'{self.output.stem}_part{self.segment + 1:03d}{self.output.suffix}')
             self.writer = cv2.VideoWriter(
-                str(self.output), cv2.VideoWriter_fourcc(*'mp4v'), self.fps,
+                str(path), cv2.VideoWriter_fourcc(*'mp4v'), self.fps,
                 (width, height),
             )
             if not self.writer.isOpened():
-                raise RuntimeError(f'Could not open video writer: {self.output}')
-            self.get_logger().info(f'Recording {width}x{height} to {self.output}')
-            self.first_frame_at = time.monotonic()
+                raise RuntimeError(f'Could not open video writer: {path}')
+            self.segment += 1
+            self.segment_started_at = now
+            self.get_logger().info(f'Recording {width}x{height} to {path}')
+            if self.first_frame_at is None:
+                self.first_frame_at = now
         self.writer.write(frame)
         self.frames += 1
-        self.last_frame_at = time.monotonic()
+        self.last_frame_at = now
 
     def close(self) -> None:
         if self.writer is not None:
             self.writer.release()
+            self.writer = None
+            self.segment_started_at = None
 
 
 class PhotoRecorder(Node):
@@ -97,12 +113,14 @@ def main() -> int:
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--photo', action='store_true', help='Save one JPEG frame instead of video')
     parser.add_argument('--duration', type=float, default=120.0,
-                        help='Seconds after the first camera frame (default: 120)')
+                        help='Seconds after the first frame; 0 records until stopped')
     parser.add_argument('--fps', type=float, default=15.0)
+    parser.add_argument('--segment-seconds', type=float, default=120.0,
+                        help='Finalize a video segment every N seconds')
     parser.add_argument('--topic', default='/camera/color/image_raw/compressed')
     args = parser.parse_args()
-    if args.duration <= 0 or args.fps <= 0:
-        parser.error('--duration and --fps must be positive')
+    if args.duration < 0 or args.fps <= 0 or args.segment_seconds <= 0:
+        parser.error('--duration must be nonnegative; --fps and --segment-seconds must be positive')
     if args.photo:
         if args.output.suffix.lower() not in ('.jpg', '.jpeg'):
             parser.error('--photo requires a .jpg output path')
@@ -112,8 +130,9 @@ def main() -> int:
 
     signal.signal(signal.SIGTERM, handle_term)
     rclpy.init()
-    recorder = VideoRecorder(args.topic, args.output, args.fps)
+    recorder = VideoRecorder(args.topic, args.output, args.fps, args.segment_seconds)
     started = time.monotonic()
+    last_warning = 0.0
     try:
         while rclpy.ok():
             rclpy.spin_once(recorder, timeout_sec=0.5)
@@ -121,10 +140,14 @@ def main() -> int:
             if recorder.first_frame_at is None and now - started > 15:
                 raise RuntimeError('No camera frames received within 15 seconds')
             if recorder.first_frame_at is not None:
-                if now - recorder.first_frame_at >= args.duration:
+                if args.duration and now - recorder.first_frame_at >= args.duration:
                     break
                 if recorder.last_frame_at is not None and now - recorder.last_frame_at > 10:
-                    raise RuntimeError('Camera stream stopped for 10 seconds')
+                    if recorder.writer is not None:
+                        recorder.close()
+                    if now - last_warning > 10:
+                        recorder.get_logger().warning('Camera stream stopped; waiting for frames to resume')
+                        last_warning = now
     except KeyboardInterrupt:
         pass
     finally:

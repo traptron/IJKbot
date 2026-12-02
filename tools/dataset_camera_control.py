@@ -37,24 +37,30 @@ def read_state() -> dict:
     except (OSError, ValueError):
         return {'recording': False, 'file': None, 'frames': None}
     path = Path(data['file'])
-    return {'recording': running(int(data['pid']), str(path)),
-            'file': str(path), 'bytes': path.stat().st_size if path.exists() else 0,
+    parts = ([path] if path.exists() else []) + sorted(path.parent.glob(
+        f'{path.stem}_part*{path.suffix}'))
+    recording = running(int(data['pid']), str(path))
+    return {'recording': recording, 'streaming': bool(parts) and recording and
+            time.time() - parts[-1].stat().st_mtime < 10,
+            'file': str(path), 'files': [str(part) for part in parts],
+            'bytes': sum(part.stat().st_size for part in parts),
             'pid': int(data['pid'])}
 
 
-def capture_name(extension: str) -> Path:
-    return DATA_DIR / f'polygon_{datetime.now().strftime("%Y%m%d_%H%M%S_%f")}.{extension}'
+def capture_name(extension: str, dataset: str = 'evacuation') -> Path:
+    return DATA_DIR / f'{dataset}_{datetime.now().strftime("%Y%m%d_%H%M%S_%f")}.{extension}'
 
 
-def start() -> dict:
+def start(dataset: str = 'evacuation') -> dict:
     current = read_state()
     if current['recording']:
         raise RuntimeError(f'Video already recording: {current["file"]}')
-    path = capture_name('mp4')
+    path = capture_name('mp4', dataset)
     log = path.with_suffix('.log')
     with log.open('wb') as stream:
         process = subprocess.Popen(
-            [sys.executable, str(RECORDER), '--output', str(path), '--duration', '1800'],
+            [sys.executable, str(RECORDER), '--output', str(path), '--duration', '0',
+             '--segment-seconds', '120'],
             stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
             start_new_session=True, close_fds=True,
         )
@@ -103,13 +109,15 @@ def photo() -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['start', 'stop', 'status', 'photo'])
+    parser.add_argument('--dataset', choices=['evacuation', 'ice_challenge'],
+                        default='evacuation')
     args = parser.parse_args()
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     with LOCK.open('w') as stream:
         fcntl.flock(stream, fcntl.LOCK_EX)
         try:
-            result = {'start': start, 'stop': stop, 'status': read_state,
-                      'photo': photo}[args.action]()
+            result = start(args.dataset) if args.action == 'start' else {
+                'stop': stop, 'status': read_state, 'photo': photo}[args.action]()
             print(json.dumps(result, ensure_ascii=False))
             return 0
         except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:

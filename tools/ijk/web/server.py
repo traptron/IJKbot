@@ -162,7 +162,7 @@ class ControlCenterServer(ControlServices):
             'map_job': next((job for job in reversed(list(self.jobs.values())) if job.get('type','map_save')=='map_save'), None)})
 
     async def camera_recording_status(self, request):
-        if self.mock or self.local or not self.robot_ip:
+        if self.local or not self.robot_ip:
             return web.json_response({'available': False, 'recording': False, 'file': None})
         try:
             return web.json_response({'available': True,
@@ -171,11 +171,13 @@ class ControlCenterServer(ControlServices):
             raise web.HTTPServiceUnavailable(text=str(exc)) from exc
 
     async def camera_recording_action(self, request):
-        if self.mock or self.local or not self.robot_ip:
+        if self.local or not self.robot_ip:
             raise web.HTTPConflict(text='Запись доступна только на подключённом роботе')
         action = request.match_info['action']
         try:
-            result = await asyncio.to_thread(self.camera_capture.action, action)
+            data = await request.json() if action == 'start' else {}
+            result = await asyncio.to_thread(self.camera_capture.action, action,
+                                             data.get('dataset', 'evacuation'))
         except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
             raise web.HTTPServiceUnavailable(text=str(exc)) from exc
         await self.log(f'Камера: {action}; файл на Orin: {result.get("file", "—")}')
