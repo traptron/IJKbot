@@ -53,7 +53,8 @@ except ImportError:
 # Nav2 Action импорты
 NAV2_ACTION_AVAILABLE = False
 try:
-    from nav2_msgs.action import NavigateToPose
+    from nav2_msgs.action import FollowPath, NavigateToPose
+    from nav_msgs.msg import Path as NavPath
     NAV2_ACTION_AVAILABLE = True
 except ImportError:
     class NavigateToPose:
@@ -703,6 +704,20 @@ class MissionStateMachine:
                 self.state = MissionState.PREPARATION
                 self.llm_parsed = False
                 raise ValueError('Нет достижимых точек осмотра выбранного ориентира')
+            reference = getattr(self.ros_node, 'bridge_reference', None)
+            if reference:
+                bridge_cells = {tuple(cell) for cell in self.llm_client.arena['objects']['bridges']['cells']}
+                self.waypoints_queue = [p for p in self.waypoints_queue if p.cell not in bridge_cells]
+                if interp.target_landmark_id == 'bridges':
+                    x, y, yaw = reference['corner_view']
+                    self.waypoints_queue.insert(0, Waypoint(x, y, yaw, (4, 4), 'Угловая клетка'))
+                if not self.waypoints_queue:
+                    self.state = MissionState.PREPARATION
+                    self.llm_parsed = False
+                    self.command_interpretation = None
+                    raise ValueError('Для ориентира требуется точка осмотра вне настила')
+                self.waypoints_queue = self.waypoints_queue[:4]
+
             self.inspection_waypoints = list(self.waypoints_queue)
 
             self.current_waypoint_idx = 0
@@ -911,6 +926,9 @@ class MissionStateMachine:
     def _landmark_bearing(self) -> float:
         """Aim from the actual arrival pose to the semantic landmark's centre."""
         from brain.llm_client import load_arena
+        if (getattr(self.ros_node, 'bridge_reference', None) and self.current_waypoint
+                and self.current_waypoint.cell == (4, 4)):
+            return self.current_waypoint.yaw
         arena = getattr(self.llm_client, 'arena', None) or load_arena()
         target = self.command_interpretation.target_landmark_id if self.command_interpretation else ''
         cells = arena.get('objects', {}).get(target, {}).get('cells', [])
@@ -1346,12 +1364,26 @@ class MissionROSNode:
         self._canceling_goal: bool = False
         self.last_odom_received_at: Optional[float] = None
         self.terrain_status: Optional[tuple[float, dict]] = None
+        self.bridge_reference = None
+        self.bridge_action_client = None
+        self.bridge_stage = None
+        self.bridge_route = None
+        self.bridge_options = []
+        self.bridge_destination = None
+        self.bridge_stopped = None
 
         if ROS2_AVAILABLE:
             try:
                 if not rclpy.ok():
                     rclpy.init()
                 self.node = Node("mission_state_machine")
+                if reference := os.environ.get('IJKBOT_BRIDGE_REFERENCE'):
+                    with Path(reference).open() as stream:
+                        data = json.load(stream)
+                    if data['arena_version'] != sm.llm_client.arena['version']:
+                        raise ValueError('Эталон мостов не соответствует карте миссии')
+                    self.bridge_reference = data
+                    self.bridge_action_client = ActionClient(self.node, FollowPath, '/follow_path')
 
                 from brain.mission_navigation import MissionNavigation
                 self.navigation = MissionNavigation(self)
@@ -1646,7 +1678,36 @@ class MissionROSNode:
             return check()
         return MissionROSNode.has_fresh_odometry(self)
 
-    def send_nav_goal(self, x: float, y: float, yaw: float) -> None:
+    def send_nav_goal(self, x: float, y: float, yaw: float, *, bridge_segment: bool = False) -> None:
+        """Отправка цели в Nav2 через ActionClient NavigateToPose или fallback в топик /goal_pose."""
+        check = getattr(self, "has_fresh_odometry", None)
+        if not self.sm.mock_mode and callable(check) and not check():
+            self.sm._log("ERROR", "Нет свежей одометрии /odom: цель Nav2 не отправлена")
+            return
+        with self.sm.lock:
+            if not bridge_segment and getattr(self, 'bridge_reference', None):
+                from brain.bridge_route import route_options
+
+                if not self.update_pose_from_tf():
+                    self._pause_bridge('Для нового маршрута нужна подтверждённая поза на ровной площадке')
+                    return
+                start = self.sm.robot_x, self.sm.robot_y
+                if self.bridge_stopped:
+                    safe_poses = (self.bridge_stopped.entry, self.bridge_stopped.exit,
+                                  self.bridge_reference['start_pose'][:2])
+                    if all(math.dist(start, pose) > .05 for pose in safe_poses):
+                        self._pause_bridge('После остановки на мосту движение доступно с ровной площадки')
+                        return
+                    self.bridge_stopped = None
+                routes = route_options(self.bridge_reference, start, (x, y))
+                if routes:
+                    self.bridge_options = routes
+                    self.bridge_destination = (x, y, yaw)
+                    self._approach_bridge()
+                    return
+            MissionROSNode._send_pose_goal(self, x, y, yaw)
+
+    def _send_pose_goal(self, x: float, y: float, yaw: float) -> None:
         """Serialize replacement goals after the previous action's terminal result."""
         with self.sm.lock:
             if not all(math.isfinite(v) for v in (x, y, yaw)):
@@ -1751,6 +1812,88 @@ class MissionROSNode:
             self.sm._log('ERROR', f'Ошибка отправки Nav2: {exc}')
             MissionROSNode._navigation_failed(self)
 
+    def _pause_bridge(self, reason):
+        self.cancel_nav_goal()
+        self.goal_status = None
+        self.sm.previous_state = self.sm.state
+        self.sm.state = MissionState.PAUSED
+        self.sm.evacuation.reason = reason
+        self.sm._publish_zero_velocity()
+        self.sm._log('ERROR', reason)
+
+    def _approach_bridge(self):
+        if not self.bridge_options:
+            self._pause_bridge('Доступные въезды на мост перекрыты')
+            return
+        self.bridge_route = self.bridge_options.pop(0)
+        self.bridge_stage = 'approach'
+        route = self.bridge_route
+        self.sm._log('NAV', f'Подъезд к мосту {route.identifier}')
+        self.send_nav_goal(*route.entry, route.yaw, bridge_segment=True)
+
+    def _follow_bridge(self):
+        route = self.bridge_route
+        if not self.bridge_action_client.server_is_ready():
+            self._pause_bridge('Nav2 FollowPath для моста недоступен')
+            return
+        goal = FollowPath.Goal()
+        goal.path = NavPath()
+        goal.path.header.frame_id = 'map'
+        goal.path.header.stamp = self.node.get_clock().now().to_msg()
+        for x, y, yaw in route.poses():
+            pose = PoseStamped()
+            pose.header = goal.path.header
+            pose.pose.position.x, pose.pose.position.y = x, y
+            pose.pose.orientation.z, pose.pose.orientation.w = math.sin(yaw/2), math.cos(yaw/2)
+            goal.path.poses.append(pose)
+        goal.controller_id = 'CrossBridge'
+        goal.goal_checker_id = 'bridge_goal_checker'
+        goal.progress_checker_id = 'progress_checker'
+        self.bridge_stage = 'crossing'
+        self._cancel_requested = False
+        self._canceling_goal = False
+        self.goal_status = None
+        self._nav_goal_seq += 1
+        seq = self._nav_goal_seq
+        self._nav_goal_pending = True
+        self.sm._log('NAV', f'Проезд моста {route.identifier} по измеренной оси')
+        try:
+            future = self.bridge_action_client.send_goal_async(goal)
+            future.add_done_callback(lambda f, s=seq: self._goal_response_callback(f, s))
+        except Exception as error:
+            self._nav_goal_pending = False
+            self.sm._log('WARN', str(error))
+            self._finish_bridge_segment(GoalStatus.STATUS_ABORTED)
+
+    def _finish_bridge_segment(self, status):
+        stage = getattr(self, 'bridge_stage', None)
+        if stage is None:
+            return
+        self.goal_status = None
+        route = self.bridge_route
+        pose_ready = self.has_fresh_odometry() and self.update_pose_from_tf()
+        if not pose_ready:
+            self._pause_bridge('Потеря позы на маршруте через мост')
+            return
+        position = self.sm.robot_x, self.sm.robot_y
+        if stage == 'approach':
+            aligned = abs(self.sm._yaw_error(route.yaw, self.sm.robot_yaw)) <= .15
+            if status == GoalStatus.STATUS_SUCCEEDED and aligned and math.dist(position, route.entry) <= .05:
+                self._follow_bridge()
+            else:
+                self._approach_bridge()
+        elif status == GoalStatus.STATUS_SUCCEEDED and math.dist(position, route.exit) <= .05:
+            target = self.bridge_destination
+            self.sm._log('NAV', f'Съезд с моста {route.identifier} подтверждён')
+            self.bridge_stage = None
+            self.send_nav_goal(*target, bridge_segment=True)
+        elif math.dist(position, route.entry) <= .05:
+            self._approach_bridge()
+        else:
+            terrain = self.terrain_status
+            reason = terrain[1].get('reason') if terrain and time.monotonic()-terrain[0] <= 1 else None
+            self._pause_bridge(f'Остановка на мосту {route.identifier}. {reason or "Проезд прерван"}')
+
     def _goal_response_callback(self, future: Any, seq: Optional[int] = None) -> None:
         with self.sm.lock:
             try:
@@ -1834,6 +1977,8 @@ class MissionROSNode:
                 if not canceled and getattr(getattr(result, 'result', None), 'error_code', 0):
                     self.goal_status = GoalStatus.STATUS_ABORTED
                 self.sm._log('NAV', f'Nav2 завершён: {result.status}')
+                if not canceled and getattr(self, 'bridge_stage', None):
+                    self._finish_bridge_segment(self.goal_status)
                 MissionROSNode._dispatch_desired_goal(self, from_callback=True)
             except Exception as exc:
                 self._canceling_goal = False
@@ -1874,9 +2019,14 @@ class MissionROSNode:
         except Exception as exc:
             self.sm._log('ERROR', f'Ошибка отмены Nav2: {exc}')
 
-    def cancel_nav_goal(self) -> None:
+    def cancel_nav_goal(self, *, keep_bridge: bool = False) -> None:
         """Never release action ownership before its terminal result."""
         with self.sm.lock:
+            if not keep_bridge and getattr(self, 'bridge_stage', None):
+                if self.bridge_stage == 'crossing':
+                    self.bridge_stopped = self.bridge_route
+                self.bridge_stage = None
+                self.bridge_options = []
             self._nav_goal_seq = getattr(self, '_nav_goal_seq', 0) + 1
             self._nav_goal_pending = False
             self._desired_goal = None
@@ -1892,6 +2042,9 @@ class MissionROSNode:
     def _navigation_failed(self) -> None:
         """Keep failed actions from restarting a paused or stopped mission."""
         self._desired_goal = None
+        if getattr(self, 'bridge_stage', None):
+            self._finish_bridge_segment(GoalStatus.STATUS_ABORTED)
+            return
         self.goal_status = GoalStatus.STATUS_ABORTED
         if self.sm.state not in (MissionState.PAUSED, MissionState.EMERGENCY_STOP,
                                  MissionState.PREPARATION, MissionState.MISSION_COMPLETE):

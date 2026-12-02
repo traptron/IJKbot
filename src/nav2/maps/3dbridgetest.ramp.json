@@ -1,0 +1,9 @@
+{
+  "toe": [2.946, 2.018],
+  "top": [2.982, 2.667],
+  "width_m": 0.70,
+  "rise_m": 0.12,
+  "map_origin": [-6.175, -6.075, 0],
+  "map_resolution": 0.05,
+  "image_sha256": "e117611e9474daa88bae4cbc2ecb04d4f0a917bb2006535189ee90427505700b"
+}

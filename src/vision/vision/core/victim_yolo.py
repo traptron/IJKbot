@@ -328,7 +328,7 @@ def _decode_yolo_output(
 
 
 class YoloDetector:
-    """Lazy multi-backend YOLO detector supporting TensorRT (.engine), ONNX (.onnx), Ultralytics (.pt), or mock."""
+    """Lazy YOLO detector for TensorRT, ONNX Runtime, OpenCV DNN, or Ultralytics."""
 
     def __init__(
         self,
@@ -384,7 +384,7 @@ class YoloDetector:
             if suffix not in mapping:
                 raise ValueError(f'Cannot infer YOLO backend from model extension: {suffix!r}')
             return mapping[suffix]
-        if mode not in ('tensorrt', 'onnx', 'ultralytics'):
+        if mode not in ('tensorrt', 'onnx', 'opencv', 'ultralytics'):
             raise ValueError(f'Unsupported YOLO backend: {backend!r}')
         return mode
 
@@ -410,6 +410,12 @@ class YoloDetector:
             providers = [p for p in ('CUDAExecutionProvider', 'CPUExecutionProvider') if p in ort.get_available_providers()]
             session = ort.InferenceSession(str(self.model_path), providers=providers or None)
             self._runtime = (session, session.get_inputs()[0].name)
+            return
+
+        if self.backend == 'opencv':
+            import cv2
+
+            self._runtime = cv2.dnn.readNetFromONNX(str(self.model_path))
             return
 
         if self.backend == 'tensorrt':
@@ -471,9 +477,13 @@ class YoloDetector:
 
         h, w = bgr_image.shape[:2]
         tensor, scale, pad_wh = _letterbox_rgb(bgr_image, self.input_size)
-        if self.backend == 'onnx':
-            session, input_name = self._runtime
-            output = session.run(None, {input_name: tensor})[0]
+        if self.backend in ('onnx', 'opencv'):
+            if self.backend == 'opencv':
+                self._runtime.setInput(tensor)
+                output = self._runtime.forward()
+            else:
+                session, input_name = self._runtime
+                output = session.run(None, {input_name: tensor})[0]
             return _decode_yolo_output(
                 output,
                 scale=scale,

@@ -16,7 +16,8 @@ pluginlib_export_plugin_description_file(nav2_costmap_2d plugins.xml)
 install(TARGETS bridge_layer LIBRARY DESTINATION lib)
 
 install(PROGRAMS scripts/bridge_guard.py scripts/bridge_snapshot.py scripts/cloud_preview.py
-  scripts/mapping_depth_filter.py scripts/navigation_depth.py
+  scripts/mapping_depth_filter.py scripts/navigation_depth.py scripts/saved_cloud_preview.py
+  scripts/replay_odometry.py scripts/bridge_record.py
   DESTINATION lib/${PROJECT_NAME})
-install(FILES scripts/surface.py DESTINATION lib/${PROJECT_NAME})
+install(FILES scripts/surface.py scripts/ramp_profile.py DESTINATION lib/${PROJECT_NAME})
 ament_package()

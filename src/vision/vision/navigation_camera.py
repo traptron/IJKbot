@@ -1,0 +1,100 @@
+"""Draw live YOLO and QR results on the same compressed navigation frame."""
+
+import os
+from pathlib import Path
+
+import cv2
+import numpy as np
+import rclpy
+from rclpy.executors import ExternalShutdownException
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from sensor_msgs.msg import CompressedImage
+
+from .core.victim_yolo import YoloDetection, YoloDetector, encode_observation_jpeg
+from .qr_decoder import QrDetection, annotate_qr_image, decode_image
+
+
+def annotate_frame(image: np.ndarray, detections: list[YoloDetection], qr: QrDetection | None) -> np.ndarray:
+    preview = image.copy()
+    height, width = preview.shape[:2]
+    for detection in detections:
+        x1, y1, x2, y2 = (round(value) for value in detection.bbox_xyxy)
+        color = (255, 180, 35)
+        cv2.rectangle(preview, (max(0, x1), max(0, y1)),
+                      (min(width-1, x2), min(height-1, y2)), color, 2)
+        cv2.putText(preview, f'{detection.label} {detection.confidence:.0%}', (max(0, x1), max(16, y1-5)),
+                    cv2.FONT_HERSHEY_SIMPLEX, .48, color, 2, cv2.LINE_AA)
+    if qr is not None and qr.corners:
+        preview = annotate_qr_image(preview, qr.corners)
+        x, y = min(qr.corners, key=lambda point: point[1])
+        text = ''.join(char if char.isascii() and char.isprintable() else '?' for char in qr.text[:48])
+        cv2.putText(preview, f'QR: {text}', (min(max(0, x), width-90), max(16, y-5)),
+                    cv2.FONT_HERSHEY_SIMPLEX, .48, (0, 255, 0), 2, cv2.LINE_AA)
+    return preview
+
+
+def model_path() -> Path:
+    cache = Path(os.environ.get('XDG_CACHE_HOME', Path.home() / '.cache'))
+    default = cache / 'ijkbot/navigation-yolo/victim_yolo11n.onnx'
+    return Path(os.environ.get('IJKBOT_NAV_YOLO_MODEL', str(default))).expanduser()
+
+
+class NavigationCamera(Node):
+    def __init__(self):
+        super().__init__('navigation_camera')
+        cv2.setNumThreads(2)
+        path = Path(self.declare_parameter('model_path', str(model_path())).value).expanduser()
+        self.detector = None
+        if path.is_file():
+            backend = 'opencv' if path.suffix.lower() == '.onnx' else 'auto'
+            try:
+                self.detector = YoloDetector(path, backend=backend, conf_threshold=.40)
+                self.get_logger().info(f'Модель YOLO для превью: {path}')
+            except ValueError as error:
+                self.get_logger().warning(f'YOLO недоступен, QR остаётся активным: {error}')
+        else:
+            self.get_logger().warning(f'Модель YOLO отсутствует: {path}. Доступно превью с QR.')
+        self.latest: CompressedImage | None = None
+        self.output = self.create_publisher(
+            CompressedImage, '/navigation/camera/image/compressed', qos_profile_sensor_data)
+        self.create_subscription(CompressedImage, '/camera/preview/image_raw/compressed',
+                                 self.receive, qos_profile_sensor_data)
+        self.create_timer(.2, self.publish_preview)
+
+    def receive(self, msg: CompressedImage) -> None:
+        self.latest = msg
+
+    def publish_preview(self) -> None:
+        message, self.latest = self.latest, None
+        if message is None or not message.data or not self.output.get_subscription_count():
+            return
+        try:
+            image = cv2.imdecode(np.frombuffer(message.data, dtype=np.uint8), cv2.IMREAD_COLOR)
+            if image is None:
+                return
+            detections = []
+            if self.detector is not None:
+                try:
+                    detections = self.detector.detect(image)
+                except (cv2.error, ImportError, OSError, RuntimeError, ValueError) as error:
+                    self.get_logger().warning(f'YOLO недоступен, QR остаётся активным: {error}')
+                    self.detector = None
+            qr = decode_image(image, render_jpeg=False, upscale=False)
+            decorated = annotate_frame(image, detections, qr)
+            jpeg = encode_observation_jpeg(decorated, max_height=480, quality=75)
+            self.output.publish(CompressedImage(header=message.header, format='bgr8; jpeg compressed bgr8', data=jpeg))
+        except (cv2.error, RuntimeError, ValueError) as error:
+            self.get_logger().warning(str(error), throttle_duration_sec=5.)
+
+
+def main():
+    rclpy.init()
+    node = NavigationCamera()
+    try:
+        rclpy.spin(node)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()

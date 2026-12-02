@@ -146,6 +146,11 @@ class Evacuation:
             if obs.label == getattr(sm.command_interpretation, 'target_landmark_id', None):
                 self.landmark_confirmed = True
             return
+        if getattr(sm.ros_node, 'bridge_reference', None):
+            from brain.bridge_route import in_corner
+
+            if in_corner(*obs.position[:2]) and not in_corner(sm.robot_x, sm.robot_y):
+                return
         if self.victim is not None:
             return  # Keep the position and paths from the confirmation that started planning.
         self.observations[obs.label] = self.victim = obs
@@ -178,13 +183,13 @@ class Evacuation:
         vx, vy, _ = self.victim.position
         candidates = [cell for cell in self.paths
                       if cell not in sm.blocked_cells
-                      and math.hypot(.4+.8*cell[0]-vx, .4+.8*cell[1]-vy) >= .32
-                      and (sm.mock_mode or sm.ros_node.navigation.free(.4+.8*cell[0], .4+.8*cell[1]))]
+                      and math.dist(self.approach_point(cell), (vx, vy)) >= .32
+                      and (sm.mock_mode or sm.ros_node.navigation.free(*self.approach_point(cell)))]
         if not candidates:
             return
-        cell = min(candidates, key=lambda c: (round(math.hypot(.4+.8*c[0]-vx, .4+.8*c[1]-vy), 6), self.paths[c], c))
+        cell = min(candidates, key=lambda c: (round(math.dist(self.approach_point(c), (vx, vy)), 6), self.paths[c], c))
         self.selected_cell = cell
-        x, y = .4+.8*cell[0], .4+.8*cell[1]
+        x, y = self.approach_point(cell)
         sm.current_waypoint = _make_waypoint(sm, x, y, math.atan2(vy-y, vx-x), cell, 'victim_approach')
         sm._cancel_nav_goal()
         if (cell == (int(sm.robot_x/.8), int(sm.robot_y/.8)) and
@@ -199,6 +204,12 @@ class Evacuation:
         sm.state = type(sm.state).APPROACHING_VICTIM
         sm._log('NAV', f'Ближайшая доступная ячейка {cell}, путь {self.paths[cell]:.2f} м')
         sm._publish_goal_pose(sm.current_waypoint)
+
+    def approach_point(self, cell):
+        reference = getattr(self.sm.ros_node, 'bridge_reference', None)
+        if reference and cell == (4, 4):
+            return tuple(reference['corner_view'][:2])
+        return .4+.8*cell[0], .4+.8*cell[1]
 
     def odometry(self, vx: float, vy: float, wz: float) -> None:
         now = time.monotonic()
@@ -354,8 +365,11 @@ class Evacuation:
         elif now-self.paths_at > 2 and now-self.last_home_plan > 2:
             sm.ros_node.plan_home(self.attempt_id)
             self.last_home_plan = now
-        reserve = max(30., (self.home_length / .15 + 20) if self.home_length is not None and now-self.paths_at <= 5 else 60.)
-        if elapsed >= 300-reserve and state != 'RETURNING_HOME':
+        reference = getattr(sm.ros_node, 'bridge_reference', None)
+        speed = float(reference['calibration']['max_speed_m_s']) if reference else .15
+        reserve = max(30., (self.home_length / speed + 20) if self.home_length is not None and now-self.paths_at <= 5 else 60.)
+        if (elapsed >= 300-reserve and state != 'RETURNING_HOME'
+                and getattr(sm.ros_node, 'bridge_stage', None) != 'crossing'):
             self.return_home('Сохранение времени на обратный путь')
             state = sm.state.value
         if not sm.mock_mode and self.victim is not None and math.dist(

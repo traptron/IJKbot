@@ -2,14 +2,16 @@
 """Capture the optimized RTAB-Map cloud and freeze a reviewed bridge reference."""
 
 import argparse
+import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import tempfile
 
 import numpy as np
 
-from surface import RESOLUTION, digest, read_reference, yaw_matrix
+from surface import RESOLUTION, digest, map_metadata_digest, read_reference, yaw_matrix
 
 
 def alignment(anchors, tolerance):
@@ -51,9 +53,16 @@ def bake(points, review):
     mask = np.zeros(x.shape, dtype=bool)
     for polygon in review['lane_polygons']:
         mask |= polygon_mask(polygon, x, y)
+    deck_checks = [
+        (polygon_mask(check['polygon'], x, y), float(check['height_m']))
+        if isinstance(check, dict) else (polygon_mask(check, x, y), .055)
+        for check in review['deck_checks']
+    ]
     deck = np.zeros(x.shape, dtype=bool)
-    for polygon in review['deck_checks']:
-        deck |= polygon_mask(polygon, x, y)
+    for region, height in deck_checks:
+        if not region.any() or not math.isfinite(height) or height <= 0:
+            raise ValueError('Provide a measured positive deck height for each deck polygon')
+        deck |= region
     if not mask.any() or not deck.any() or np.any(deck & ~mask):
         raise ValueError('Mark the full lane including both approaches, and a deck region inside it')
     keepout = np.zeros(x.shape, dtype=bool)
@@ -76,11 +85,24 @@ def bake(points, review):
     if np.isnan(heights[mask]).any():
         raise ValueError('Unobserved cells in the reviewed lane. Capture the bridge again from both sides')
     tolerance = calibration['residual_m']
-    if np.any(np.abs(heights[deck]-.055) > tolerance):
-        raise ValueError('Deck check differs from 55 mm. Verify the reference and camera mount')
-    if np.any((heights[mask] < -tolerance) | (heights[mask] > .055+tolerance)):
+    for region, height in deck_checks:
+        if np.any(np.abs(heights[region]-height) > tolerance):
+            raise ValueError(f'Deck check differs from measured height {height:.3f} m')
+    if np.any((heights[mask] < -tolerance) | (heights[mask] > max(h for _, h in deck_checks)+tolerance)):
         raise ValueError('Unexpected elevations in lane. Review the empty capture and the rail boundaries')
     return heights, np.flatnonzero(keepout)
+
+
+def reviewed_cells(polygons, heights):
+    axis = (np.arange(heights.shape[0]) + .5) * RESOLUTION
+    x, y = np.meshgrid(axis, axis)
+    mask = np.zeros(heights.shape, dtype=bool)
+    for polygon in polygons:
+        region = polygon_mask(polygon, x, y)
+        if not region.any() or np.any(region & ~np.isfinite(heights)):
+            raise ValueError('Review polygons must be entirely on the surveyed surface')
+        mask |= region
+    return np.flatnonzero(mask).tolist()
 
 
 def build(args):
@@ -101,6 +123,26 @@ def build(args):
         'database_sha256': digest(args.database), 'cloud_sha256': digest(args.cloud),
         'calibration': review['calibration'], 'start_pose': start_pose,
     }
+    if crossings := review.get('crossings'):
+        import yaml
+
+        if any(not isinstance(check, dict) for check in review['deck_checks']):
+            raise ValueError('Enter the measured height of each deck in deck_checks')
+        map_path = Path(arena['occupancy_map'])
+        metadata = yaml.safe_load(map_path.read_text())
+        image_path = map_path.parent / metadata['image']
+        if hashlib.sha256(map_path.read_bytes() + image_path.read_bytes()).hexdigest() != data['occupancy_sha256']:
+            raise ValueError('Approved occupancy map changed before the bridge review')
+        data['occupancy_metadata_sha256'] = map_metadata_digest(metadata)
+        data['occupancy_image_sha256'] = digest(image_path)
+        data['crossings'] = [dict(id=crossing['id'], entry=crossing['entry'],
+                                  exit=crossing['exit']) for crossing in crossings]
+        data['corner_view'] = review['corner_view']
+        span = reviewed_cells([crossing['span_polygon'] for crossing in crossings], heights)
+        raised = np.flatnonzero(heights > data['calibration']['residual_m'])
+        data['planner_barrier'] = np.union1d(span, raised).astype(int).tolist()
+        data['static_surface_cells'] = reviewed_cells(review.get('static_surface_polygons', []), heights)
+        data['filter_lidar_surface'] = review.get('filter_lidar_surface', False)
     with tempfile.NamedTemporaryFile(mode='w', suffix='.json', dir=args.output.parent) as temporary:
         json.dump(data, temporary, allow_nan=False, separators=(',', ':'))
         temporary.flush()
@@ -195,7 +237,9 @@ def preview(args):
 
 
 def main():
-    from rclpy.utilities import remove_ros_args
+    import sys
+
+    from surface import navigation_map
 
     parser = argparse.ArgumentParser()
     actions = parser.add_subparsers(required=True)
@@ -209,7 +253,15 @@ def main():
     view = actions.add_parser('preview')
     view.add_argument('reference', type=Path)
     view.set_defaults(run=preview)
-    args = parser.parse_args(remove_ros_args()[1:])
+    derive = actions.add_parser('navigation-map')
+    for name in ('map', 'reference', 'output'):
+        derive.add_argument(f'--{name}', type=Path, required=True)
+    derive.set_defaults(run=lambda args: print(navigation_map(args.map, args.reference, args.output)))
+    argv = sys.argv[1:]
+    if '--ros-args' in argv:
+        from rclpy.utilities import remove_ros_args
+        argv = remove_ros_args()[1:]
+    args = parser.parse_args(argv)
     args.run(args)
 
 

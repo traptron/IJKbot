@@ -384,11 +384,45 @@ def test_competition_uses_training_occupancy_map(tmp_path, monkeypatch):
     assert f'map:={occupancy}' in launches[0]
 
 
-def test_navigate_realsense_uses_calibrated_depth_pipeline(monkeypatch):
+def test_competition_bridge_replay_shares_reference_and_disables_drivers(tmp_path, monkeypatch):
+    import hashlib
+    import json
+    from types import SimpleNamespace
+
+    from tools.ijk.profiles.competition import run_competition
+
+    occupancy = tmp_path / 'occupancy.yaml'
+    occupancy.write_text('image: occupancy.pgm\n')
+    image = tmp_path / 'occupancy.pgm'
+    image.write_bytes(b'P5\n1 1\n255\n\xff')
+    checksum = hashlib.sha256(occupancy.read_bytes()+image.read_bytes()).hexdigest()
+    arena = tmp_path / 'arena.json'
+    arena.write_text(json.dumps({'training_state': 'MAP_READY', 'version': 'reviewed',
+                                 'occupancy_map': str(occupancy), 'occupancy_sha256': checksum}))
+    reference = tmp_path / 'bridge.json'
+    reference.write_text(json.dumps({'arena_version': 'reviewed', 'occupancy_sha256': checksum,
+                                    'calibration': {'max_speed_m_s': .10}, 'crossings': [{}]}))
+    monkeypatch.setenv('IJKBOT_ARENA_FILE', str(arena))
+    launches = []
+
+    def launch(args, env_extra=None):
+        launches.append((args, env_extra))
+
+    runner = SimpleNamespace(local=True, domain_id=42, robot_ip=None,
+                             run_local_process=launch, wait_with_ctrl_c=lambda: None)
+    run_competition(runner, load_config(), mock=True, rviz=False, terrain_3d=True)
+    assert f'bridge_reference:={reference}' in launches[0][0]
+    assert {'replay:=true', 'enable_motors:=false', 'use_sim_time:=true'} <= set(launches[0][0])
+    assert launches[1][1] == {'IJKBOT_BRIDGE_REFERENCE': str(reference)}
+
+
+@pytest.mark.parametrize('profile_speed, expected_speed', [(0.25, 0.20), (0.12, 0.12)])
+def test_navigate_realsense_uses_calibrated_depth_pipeline(monkeypatch, profile_speed, expected_speed):
     import shlex
     from tools.ijk.profiles import navigate
     cfg = load_config()
     cfg.hardware.camera_type = 'realsense'
+    cfg.profiles['navigate'].max_linear_velocity = profile_speed
     cfg.profiles['mapping'].sensor_mounts_file = '~/.ros/ijk/mounts.yaml'
     runner = Runner(cfg, robot_ip='192.0.2.2')
     commands = []
@@ -401,3 +435,68 @@ def test_navigate_realsense_uses_calibrated_depth_pipeline(monkeypatch):
     assert 'sensor_mounts_file:=~/.ros/ijk/mounts.yaml' in args
     assert 'use_amcl:=true' in args
     assert 'color_profile:=1920x1080x15' in args
+    assert f'max_linear_velocity:={expected_speed}' in args
+
+
+@pytest.mark.parametrize('surveyed_ramp', [False, True])
+def test_navigate_requires_an_explicit_ramp_profile_request(monkeypatch, tmp_path, surveyed_ramp):
+    import shlex
+    from tools.ijk.profiles import navigate
+
+    cfg = load_config()
+    cfg.hardware.camera_type = 'realsense'
+    map_file = tmp_path / 'field.yaml'
+    map_file.touch()
+    ramp = tmp_path / 'field.ramp.json'
+    ramp.touch()
+    runner = Runner(cfg, robot_ip='192.0.2.2')
+    commands, sync = [], []
+    monkeypatch.setattr(navigate, 'sync_map_to_pi', lambda *args: sync.append(args))
+    monkeypatch.setattr(runner, 'start_remote_launch', commands.append)
+    monkeypatch.setattr(runner, 'wait_with_ctrl_c', lambda: None)
+    navigate.run_navigate(runner, cfg, map_name=str(map_file), use_amcl=True, rviz=False,
+                          surveyed_ramp=surveyed_ramp)
+    assert sync == [(runner, map_file, ramp) if surveyed_ramp else (runner, map_file)]
+    args = shlex.split(commands[0])
+    assert (f'ramp_profile:={runner.remote_ws}/src/nav2/maps/field.ramp.json' in args) is surveyed_ramp
+    assert ('max_linear_velocity:=0.05' in args) is surveyed_ramp
+
+
+def test_navigate_displays_the_saved_colored_map(monkeypatch, tmp_path):
+    from tools.ijk.profiles import navigate
+
+    map_file = tmp_path / 'field.yaml'
+    map_file.touch()
+    map_file.with_suffix('.preview.npz').touch()
+    runner = Runner(load_config(), mock=True)
+    commands = []
+    monkeypatch.setattr(runner, 'run_local_process', commands.append)
+    monkeypatch.setattr(runner, 'wait_with_ctrl_c', lambda: None)
+    navigate.run_navigate(runner, runner.config, map_name=str(map_file), mock=True)
+    assert ['ros2', 'run', 'terrain', 'saved_cloud_preview.py', 'publish', str(map_file)] in commands
+
+
+def test_navigate_camera_uses_a_single_compressed_view(monkeypatch, tmp_path):
+    import yaml
+
+    from tools.ijk.profiles import navigate
+
+    map_file = tmp_path / 'field.yaml'
+    map_file.touch()
+    runner = Runner(load_config(), mock=True)
+    commands = []
+
+    def launch(args):
+        commands.append(args)
+        if 'rviz2' in args:
+            config = yaml.safe_load(Path(args[-1]).read_text())
+            displays = {d.get('Name'): d for d in config['Visualization Manager']['Displays']}
+            image = displays['Камера Navigate · YOLO и QR']
+            assert image['Enabled'] and image['Transport Hint'] == 'compressed'
+            assert image['Topic']['Value'] == '/navigation/camera/image'
+            assert not displays['QR Camera (Green Box)']['Enabled']
+
+    monkeypatch.setattr(runner, 'run_local_process', launch)
+    monkeypatch.setattr(runner, 'wait_with_ctrl_c', lambda: None)
+    navigate.run_navigate(runner, runner.config, map_name=str(map_file), mock=True, terrain_3d=True)
+    assert ['ros2', 'run', 'vision', 'navigation_camera'] in commands

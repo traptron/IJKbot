@@ -320,7 +320,7 @@ async function runMaintenance(action){
 $('#discover').onclick=()=>runMaintenance('discovery');
 $$('[data-op]').forEach(b=>b.onclick=()=>runMaintenance(b.dataset.op));
 $('#open-ops-logs').onclick=()=>document.querySelector('[data-tab="logs"]').click();
-const pageCopy={control:['Управление','Ручное движение и настройки запуска'],maps:['Карты','Сохранённые пространства для навигации'],health:['Состояние','Приводы, датчики и качество связи'],routes:['Места и маршруты','Точки назначения на выбранной карте'],bench:['Стенд','Проверка отдельных подсистем'],ops:['Обслуживание','Подключение и настройки системы'],logs:['Журнал','События и вывод процессов']};
+const pageCopy={control:['Управление','Ручное движение и настройки запуска'],maps:['Карты','Сохранённые пространства для навигации'],health:['Состояние','Приводы, датчики и качество связи'],routes:['Места и маршруты','Точки назначения на выбранной карте'],bridges:['Мосты','Съёмка, профиль поверхности и пробный заезд'],bench:['Стенд','Проверка отдельных подсистем'],ops:['Обслуживание','Подключение и настройки системы'],logs:['Журнал','События и вывод процессов']};
 const mobileNavigation=matchMedia('(max-width:900px)');
 function syncNavigation(){document.querySelector('.sidebar').toggleAttribute('inert',mobileNavigation.matches&&!document.body.classList.contains('nav-open'));}
 mobileNavigation.addEventListener('change',syncNavigation);syncNavigation();
@@ -358,3 +358,32 @@ $('#simulation-toggle').onchange=async event=>{
   }catch(e){notice(e.message);}
   finally{modeBusy=false;updateControls();}
 };
+
+let bridgeRecordingBusy=false;
+async function refreshBridgeRecording(){
+  try{
+    const recording=await get('/api/bridges/recording');
+    $('#bridge-record-status').textContent=recording.message;
+    $('#bridge-record-directory').textContent=recording.directory||'';
+    const active=['starting','recording','saving'].includes(recording.state);
+    $('#bridge-record-start').disabled=bridgeRecordingBusy||active;
+    $('#bridge-record-finish').disabled=bridgeRecordingBusy||!['starting','recording'].includes(recording.state);
+  }catch(error){$('#bridge-record-status').textContent=error.message;}
+  setTimeout(refreshBridgeRecording,2000);
+}
+async function bridgeRecordingAction(operation){
+  if(bridgeRecordingBusy)return;
+  bridgeRecordingBusy=true;
+  $('#bridge-record-start').disabled=true;
+  $('#bridge-record-finish').disabled=true;
+  release();
+  try{
+    const recording=await api('/api/bridges/'+operation);
+    $('#bridge-record-status').textContent=recording.message;
+    $('#bridge-record-directory').textContent=recording.directory||'';
+  }catch(error){notice(error.message);}
+  finally{bridgeRecordingBusy=false;}
+}
+$('#bridge-record-start').onclick=()=>bridgeRecordingAction('start');
+$('#bridge-record-finish').onclick=()=>bridgeRecordingAction('finish');
+refreshBridgeRecording();

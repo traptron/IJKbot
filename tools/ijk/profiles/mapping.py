@@ -41,6 +41,12 @@ def save_current_map(runner: Runner, map_name: str = "polygon_real") -> bool:
             else:
                 lines.append(line)
         yaml_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        preview = runner.run_local_process([
+            'ros2', 'run', 'terrain', 'saved_cloud_preview.py', 'capture', str(yaml_file),
+            '--if-available', '--timeout', '3',
+        ])
+        if preview.wait() != 0:
+            print('[save_map] Не удалось сохранить 3D-слой RTAB-Map.')
         print(f"[save_map] Карта успешно сохранена:\n  - YAML: {yaml_file}\n  - PGM:  {pgm_file}")
         return True
     else:
@@ -61,6 +67,7 @@ def run_mapping(
     terrain_session: Optional[str] = None,
     sensor_mounts_file: str = "",
     bridge_survey: bool = False,
+    bridge_record: bool = False,
 ) -> None:
     prof = config.profiles.get("mapping")
     speed_limit = prof.max_linear_velocity if prof else 0.20
@@ -72,6 +79,8 @@ def run_mapping(
         terrain_args = ["enable_3d:=true", f"terrain_session:={session}"]
         if bridge_survey:
             terrain_args += ["mapping_frame:=slam_map", "mapping_topic:=/terrain/slam_grid"]
+            if bridge_record:
+                terrain_args.append('bridge_record:=true')
         else:
             terrain_args.append("fused_mapping:=true")
         mounts_file = sensor_mounts_file or (prof.sensor_mounts_file if prof else "")

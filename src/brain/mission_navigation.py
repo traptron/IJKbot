@@ -73,7 +73,7 @@ class MissionNavigation:
                     return False
         return True
 
-    def path(self, x, y, callback):
+    def path(self, x, y, callback, *, start=None):
         if (self.client is None or ActionClient is None
                 or ComputePathToPose is None or not self.client.server_is_ready()):
             callback(None)
@@ -84,7 +84,12 @@ class MissionNavigation:
         goal.goal.header.stamp = self.node.get_clock().now().to_msg()
         goal.goal.pose.position.x, goal.goal.pose.position.y = float(x), float(y)
         goal.goal.pose.orientation.w = 1.0
-        goal.use_start = False
+        goal.use_start = start is not None
+        if start is not None:
+            goal.start = PoseStamped()
+            goal.start.header = goal.goal.header
+            goal.start.pose.position.x, goal.start.pose.position.y = start
+            goal.start.pose.orientation.w = 1.
 
         finished = False
         handle = None
@@ -153,10 +158,13 @@ class MissionNavigation:
         self.generation += 1
         generation = self.generation
         sm = self.wrapper.sm
+        blocked = {tuple(cell) for cell in sm.evacuation.map.get('blocked_cells', [])}
+        if getattr(self.wrapper, 'bridge_reference', None):
+            blocked.update(map(tuple, sm.evacuation.map['objects']['bridges']['cells']))
         cells = [(x, y) for x in range(5) for y in range(5)
-                 if [x, y] not in sm.evacuation.map.get('blocked_cells', [])
+                 if (x, y) not in blocked
                  and (x, y) not in sm.blocked_cells
-                 and self.free(.4+.8*x, .4+.8*y)]
+                 and self.free(*sm.evacuation.approach_point((x, y)))]
         paths = {}
 
         def next_cell(index=0):
@@ -171,12 +179,13 @@ class MissionNavigation:
                     sm.evacuation.paths_at = time.monotonic()
                     return
                 x, y = cells[index]
+                target = sm.evacuation.approach_point((x, y))
                 def ready(length):
                     with sm.lock:
-                        if length is not None and self.free(.4+.8*x, .4+.8*y):
+                        if length is not None and self.free(*target):
                             paths[x, y] = length
                         next_cell(index+1)
-                self.path(.4+.8*x, .4+.8*y, ready)
+                self.path(*target, ready)
         next_cell()
 
     def plan_home(self, attempt_id):
@@ -191,4 +200,37 @@ class MissionNavigation:
                 if runtime.attempt_id == attempt_id:
                     runtime.home_length = length
                     runtime.paths_at = time.monotonic()
-        self.path(home.x, home.y, ready)
+        reference = getattr(self.wrapper, 'bridge_reference', None)
+        routes = []
+        if reference:
+            from brain.bridge_route import route_options
+
+            sm = self.wrapper.sm
+            routes = route_options(reference, (sm.robot_x, sm.robot_y), (home.x, home.y))
+        if not routes:
+            self.path(home.x, home.y, ready)
+            return
+
+        estimates = []
+
+        def next_route(index):
+            if index == len(routes):
+                ready(min(estimates, default=None))
+                return
+            route = routes[index]
+
+            def approach_done(approach):
+                if approach is None:
+                    next_route(index+1)
+                    return
+
+                def exit_done(exit_length):
+                    if exit_length is not None:
+                        estimates.append(approach + route.length + exit_length)
+                    next_route(index+1)
+
+                self.path(home.x, home.y, exit_done, start=route.exit)
+
+            self.path(*route.entry, approach_done)
+
+        next_route(0)

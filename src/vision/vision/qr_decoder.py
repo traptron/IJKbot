@@ -144,6 +144,12 @@ def decode_jpeg(jpeg: bytes) -> Optional[QrDetection]:
     image = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
     if image is None:
         return None
+    return decode_image(image)
+
+
+def decode_image(image, *, render_jpeg: bool = True, upscale: bool = True) -> Optional[QrDetection]:
+    """Decode a BGR frame and return pixel corners for its own capture."""
+    cv2, _ = _get_cv2_and_np()
 
     text = ''
     points = None
@@ -165,7 +171,7 @@ def decode_jpeg(jpeg: bytes) -> Optional[QrDetection]:
             points = None
 
         # Дефект D12: исправление масштабирования мелких кодов на дистанции
-        if not text and (image.shape[0] <= 640 or image.shape[1] <= 640):
+        if upscale and not text and (image.shape[0] <= 640 or image.shape[1] <= 640):
             for s in (2, 4):
                 try:
                     enlarged = cv2.resize(
@@ -198,7 +204,7 @@ def decode_jpeg(jpeg: bytes) -> Optional[QrDetection]:
                 pass
 
             # Дефект D12 для fallback детектора
-            if not text and (image.shape[0] <= 640 or image.shape[1] <= 640):
+            if upscale and not text and (image.shape[0] <= 640 or image.shape[1] <= 640):
                 for s in (2, 4):
                     try:
                         enlarged = cv2.resize(
@@ -227,7 +233,7 @@ def decode_jpeg(jpeg: bytes) -> Optional[QrDetection]:
             corners = None
 
     annotated_jpeg = None
-    if corners is not None:
+    if render_jpeg and corners is not None:
         try:
             annotated_img = annotate_qr_image(image, corners)
             ok, enc = cv2.imencode('.jpg', annotated_img)

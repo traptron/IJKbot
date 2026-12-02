@@ -52,6 +52,10 @@ def run_competition(
         if role in ('operator', 'all') and not mock:
             sync_map_to_pi(runner, map_file)
     prof = config.profiles.get("competition")
+    if not sensor_mounts_file:
+        mapping = config.profiles.get('mapping')
+        sensor_mounts_file = ((prof.sensor_mounts_file if prof else '')
+                              or (mapping.sensor_mounts_file if mapping else ''))
     speed_limit = prof.max_linear_velocity if prof else 0.25
     if terrain_3d:
         speed_limit = float(bridge['calibration']['max_speed_m_s'])
@@ -83,7 +87,8 @@ def run_competition(
                        f'sensor_mounts_file:={sensor_mounts_file}', *victim_launch_args]
             if mock or runner.local:
                 runner.run_local_process(command + [f'map:={map_file}', f'bridge_reference:={reference}',
-                                                    'mock_hardware:=true', 'enable_lidar:=false', 'replay:=true'])
+                                                    'enable_lidar:=false', 'enable_motors:=false',
+                                                    'replay:=true', 'use_sim_time:=true'])
             elif runner.robot_ip:
                 maps = f'{runner.remote_ws}/src/nav2/maps'
                 remote_reference = f'{maps}/bridge-{arena["version"]}.json'
@@ -138,7 +143,10 @@ def run_competition(
             "enable_vision:=false",
             f"mock:={'true' if mock else 'false'}",
         ]
-        runner.run_local_process(laptop_cmd)
+        if terrain_3d and bridge.get('crossings'):
+            runner.run_local_process(laptop_cmd, env_extra={'IJKBOT_BRIDGE_REFERENCE': str(reference)})
+        else:
+            runner.run_local_process(laptop_cmd)
 
     # 3. RViz for Operator
     if rviz and role in ("operator", "all"):

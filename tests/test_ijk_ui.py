@@ -230,6 +230,23 @@ class WebControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.center.active_profile, 'mapping')
         self.assertEqual(list(self.center.maps.directory.iterdir()), [])
 
+    async def test_3d_mapping_save_publishes_the_color_preview_with_the_map(self):
+        self.center.mock = False
+        self.center.active_profile = 'mapping'
+        self.center.active_options = {'terrain_3d': True}
+
+        async def save_command(args, _failure):
+            if 'map_saver_cli' in args:
+                self.make_map(Path(args[args.index('-f')+1]))
+            else:
+                self.assertIn('saved_cloud_preview.py', args)
+                Path(args[-1]).with_suffix('.preview.npz').write_bytes(b'preview')
+
+        self.center.run_map_command = save_command
+        job = await self.finish_job(await self.client.post('/api/maps/save', json={'name':'cloud'}))
+        self.assertEqual(job['state'], 'succeeded')
+        self.assertEqual((self.center.maps.directory / 'cloud.preview.npz').read_bytes(), b'preview')
+
     async def test_save_then_stop(self):
         self.center.active_profile = 'mapping'
         async def saver(target): self.make_map(target)

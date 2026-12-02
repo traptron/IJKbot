@@ -3,6 +3,7 @@
 #include <cmath>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 
 #include "nav2_costmap_2d/cost_values.hpp"
 #include "nav2_costmap_2d/layer.hpp"
@@ -23,13 +24,15 @@ public:
     }
     declareParameter("block_unobserved", rclcpp::ParameterValue(true));
     node->get_parameter(name_ + ".block_unobserved", block_unobserved_);
+    declareParameter("topic", rclcpp::ParameterValue(std::string("/terrain/grid")));
+    const auto topic = node->get_parameter(name_ + ".topic").as_string();
     clock_ = node->get_clock();
     current_ = false;
     enabled_ = true;
     rclcpp::SubscriptionOptions options;
     options.callback_group = callback_group_;
     subscription_ = node->create_subscription<nav_msgs::msg::OccupancyGrid>(
-      "/terrain/grid", rclcpp::QoS(1).reliable().transient_local(),
+      topic, rclcpp::QoS(1).reliable().transient_local(),
       [this](nav_msgs::msg::OccupancyGrid::ConstSharedPtr grid) {
         const auto & info = grid->info;
         const auto & q = info.origin.orientation;

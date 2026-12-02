@@ -12,8 +12,44 @@ import pytest
 from brain.llm_client import CommandInterpretation, load_arena
 from brain.mission_sm import MissionState, MissionStateMachine, MissionROSNode
 from brain.semantic_map import SemanticTraining, STATIC_IDS, validate_snapshot
+from brain.bridge_route import route_options
 
 JPEG = base64.b64encode(b'\xff\xd8test\xff\xd9').decode()
+
+
+def test_bridge_route_reverses_for_return_and_only_retries_from_flat_entry():
+    reference = {'crossings': [
+        {'id': 'west', 'entry': [2.4, 3.6], 'exit': [3.6, 3.6]},
+        {'id': 'south', 'entry': [3.6, 2.4], 'exit': [3.6, 3.6]},
+    ]}
+    routes = route_options(reference, (2.4, 3.6), (3.6, 3.6))
+    assert [route.identifier for route in routes] == ['west', 'south']
+    assert route_options(reference, (3.6, 3.6), (2.4, 3.6))[0].exit == routes[0].entry
+    assert route_options(reference, (2.4, 3.6), (1.6, 3.6)) == []
+    assert list(routes[0].poses())[-1][:2] == routes[0].exit
+
+    node = MissionROSNode.__new__(MissionROSNode)
+    node.bridge_stage = 'crossing'
+    node.bridge_route = routes[0]
+    node.bridge_destination = (3.65, 3.65, .5)
+    node.has_fresh_odometry = Mock(return_value=True)
+    node.update_pose_from_tf = Mock(return_value=True)
+    node._approach_bridge = Mock()
+    node._pause_bridge = Mock()
+    node.send_nav_goal = Mock()
+    node.terrain_status = None
+    node.sm = SimpleNamespace(robot_x=2.4, robot_y=3.6)
+    node._finish_bridge_segment(6)
+    node._approach_bridge.assert_called_once()
+    node.sm.robot_x = 3.05
+    node._finish_bridge_segment(6)
+    node._approach_bridge.assert_called_once()
+    node._pause_bridge.assert_called_once()
+    node.sm.robot_x = 3.6
+    node.sm._log = Mock()
+    node._finish_bridge_segment(4)
+    node.send_nav_goal.assert_called_once_with(3.65, 3.65, .5, bridge_segment=True)
+    assert node.bridge_stage is None
 
 
 class LLM:

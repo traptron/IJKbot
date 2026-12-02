@@ -744,6 +744,48 @@ hr {
   margin:24px 0;
   border:0;
   border-top:1px solid var(--border)}
+.bridge-guide {
+  max-width:900px}
+.bridge-guide>details {
+  border-top:1px solid var(--border)}
+.bridge-guide summary {
+  padding:13px 0;
+  font-size:16px;
+  font-weight:500;
+  cursor:pointer}
+.bridge-guide summary::marker {
+  color:var(--accent)}
+.bridge-guide summary:focus-visible {
+  outline:2px solid var(--accent);
+  outline-offset:3px}
+.bridge-step {
+  padding-bottom:12px;
+  color:var(--secondary);
+  overflow-wrap:anywhere}
+.bridge-step h2,.bridge-step dt {
+  color:var(--text)}
+.bridge-step h2 {
+  margin-bottom:8px;
+  font-size:16px}
+.bridge-step dt {
+  margin-top:12px;
+  font-weight:500}
+.bridge-step dd {
+  margin:2px 0 0}
+.bridge-step li+li {
+  margin-top:6px}
+.bridge-step code {
+  font-family:var(--mono);
+  font-size:.92em}
+.bridge-step pre {
+  min-height:0;
+  max-height:none;
+  margin:0 0 16px;
+  padding:12px 14px;
+  overflow-wrap:normal;
+  white-space:pre}
+.bridge-step pre code {
+  font-size:inherit}
 .alert {
   margin:16px 0;
   padding:16px;

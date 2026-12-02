@@ -7,7 +7,7 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
 from launch.conditions import IfCondition, UnlessCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import LaunchConfiguration, PythonExpression
+from launch.substitutions import AndSubstitution, LaunchConfiguration, NotSubstitution, PythonExpression
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
 from launch_ros.parameter_descriptions import ParameterValue
@@ -113,6 +113,8 @@ def generate_launch_description():
     align_color_depth = PythonExpression([
         "'false' if '", LaunchConfiguration('depth_navigation'), "' == 'true' else 'true'",
     ])
+    live_camera = NotSubstitution(LaunchConfiguration('replay'))
+    ramp_navigation = LaunchConfiguration('ramp_navigation')
     camera = IncludeLaunchDescription(
         PythonLaunchDescriptionSource([
             FindPackageShare('realsense2_camera'), '/launch/rs_launch.py',
@@ -128,7 +130,18 @@ def generate_launch_description():
             'enable_sync': align_color_depth,
             'pointcloud.enable': 'false',
         }.items(),
-        condition=UnlessCondition(LaunchConfiguration('replay')),
+        condition=IfCondition(AndSubstitution(live_camera, NotSubstitution(ramp_navigation))),
+    )
+    ramp_camera = Node(
+        package='realsense2_camera', executable='realsense2_camera_node', name='camera', namespace='/',
+        output='screen', emulate_tty=True, respawn=True, respawn_delay=2., respawn_max_retries=3,
+        condition=IfCondition(AndSubstitution(live_camera, ramp_navigation)),
+        parameters=[{
+            'rgb_camera.color_profile': ParameterValue(LaunchConfiguration('color_profile'), value_type=str),
+            'depth_module.depth_profile': '640x480x15',
+            'enable_color': True, 'enable_depth': True, 'align_depth.enable': True,
+            'enable_sync': True, 'pointcloud.enable': False,
+        }],
     )
 
     return LaunchDescription([
@@ -138,20 +151,24 @@ def generate_launch_description():
         DeclareLaunchArgument('depth_profile', default_value='848x480x15'),
         DeclareLaunchArgument('mapping_3d', default_value='false'),
         DeclareLaunchArgument('depth_navigation', default_value='false'),
+        DeclareLaunchArgument('ramp_navigation', default_value='false'),
         DeclareLaunchArgument('fused_mapping', default_value='false'),
         DeclareLaunchArgument('max_scan_height', default_value='0.40'),
         DeclareLaunchArgument('scan_topic', default_value='/scan'),
         DeclareLaunchArgument('database_path', default_value=os.path.expanduser('~/.ros/ijk-rgbd.db')),
         camera,
+        ramp_camera,
         Node(
             package='bringup', executable='mapping_camera_preview.py',
             condition=IfCondition(PythonExpression([
                 "'", LaunchConfiguration('mapping_3d'), "' == 'true' or '",
-                LaunchConfiguration('depth_navigation'), "' == 'true'"])),
+                LaunchConfiguration('depth_navigation'), "' == 'true' or '",
+                LaunchConfiguration('ramp_navigation'), "' == 'true'"])),
             parameters=[
                 [FindPackageShare('bringup'), '/config/mapping_camera.yaml'],
                 {'max_fps': ParameterValue(PythonExpression([
-                    '5.0 if "', LaunchConfiguration('depth_navigation'), '" == "true" else 0.0',
+                    '5.0 if "', LaunchConfiguration('depth_navigation'), '" == "true" or "',
+                    LaunchConfiguration('ramp_navigation'), '" == "true" else 0.0',
                 ]), value_type=float)},
             ],
         ),

@@ -1,9 +1,9 @@
 <!doctype html>
 <html lang="ru">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Управление · IJKbot</title><meta name="theme-color" content="#171719"><link rel="stylesheet" href="/static/fonts/plex.css"><link rel="stylesheet" href="/static/style.css?v=graphite-green-7"></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Управление · IJKbot</title><meta name="theme-color" content="#171719"><link rel="stylesheet" href="/static/fonts/plex.css"><link rel="stylesheet" href="/static/style.css?v=graphite-green-8"></head>
 <body>
 <header><div class="brand-area"><button id="nav-toggle" aria-label="Открыть меню" aria-controls="workspace-nav" aria-expanded="false"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#menu"/></svg></button><span class="brand">IJK<span>bot</span></span><small>Пульт оператора</small></div><span class="header-context">Мобильная платформа <span class="mono">/ ROS 2</span></span><label class="mode-toggle" title="Режим меняется только при остановленном профиле и освобождённом управлении"><input id="simulation-toggle" type="checkbox" role="switch"><span class="mode-track" aria-hidden="true"></span><span>Симуляция</span></label><button id="estop" class="danger" aria-label="Аварийный стоп"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#octagon-alert"/></svg><span class="estop-label">Аварийный стоп</span><span class="estop-short" aria-hidden="true">Стоп</span></button></header>
-<aside class="sidebar"><p class="nav-label">Рабочее пространство</p><nav id="workspace-nav" aria-label="Разделы пульта"><button class="tab selected" data-tab="control" aria-current="page"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#gamepad-2"/></svg><span>Управление</span></button><button class="tab" data-tab="maps"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#map"/></svg><span>Карты</span></button><button class="tab" data-tab="health"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#activity"/></svg><span>Состояние</span></button><button class="tab" data-tab="routes"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#route"/></svg><span>Места и маршруты</span></button><button class="tab" data-tab="bench"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#cpu"/></svg><span>Стенд</span></button><button class="tab" data-tab="ops"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#settings-2"/></svg><span>Обслуживание</span></button><button class="tab" data-tab="logs"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#logs"/></svg><span>Журнал</span></button></nav><div class="sidebar-note"><i></i><p>От карты — к маршруту</p><small>Mapping → карта → Navigate</small></div></aside><button id="nav-backdrop" aria-label="Закрыть меню" tabindex="-1" hidden></button><main>
+<aside class="sidebar"><p class="nav-label">Рабочее пространство</p><nav id="workspace-nav" aria-label="Разделы пульта"><button class="tab selected" data-tab="control" aria-current="page"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#gamepad-2"/></svg><span>Управление</span></button><button class="tab" data-tab="maps"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#map"/></svg><span>Карты</span></button><button class="tab" data-tab="health"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#activity"/></svg><span>Состояние</span></button><button class="tab" data-tab="routes"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#route"/></svg><span>Места и маршруты</span></button><button class="tab" data-tab="bridges"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#route"/></svg><span>Мосты</span></button><button class="tab" data-tab="bench"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#cpu"/></svg><span>Стенд</span></button><button class="tab" data-tab="ops"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#settings-2"/></svg><span>Обслуживание</span></button><button class="tab" data-tab="logs"><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#logs"/></svg><span>Журнал</span></button></nav><div class="sidebar-note"><i></i><p>От карты — к маршруту</p><small>Mapping → карта → Navigate</small></div></aside><button id="nav-backdrop" aria-label="Закрыть меню" tabindex="-1" hidden></button><main>
 <section class="hero"><div><p class="eyebrow">IJKbot / Рабочее пространство</p><h1 id="page-title">Управление</h1><p id="page-description" class="muted">Ручное движение и настройки запуска</p></div><div id="connection" class="status">Проверка связи…</div></section>
 <section class="card health-strip"><strong id="health-summary">Ожидание телеметрии</strong><span id="lease-status" class="muted">Наблюдение</span><button class="primary" id="claim-control">Взять управление</button><button id="release-control" class="secondary" hidden>Освободить управление</button></section>
 <div id="health-signals" class="health-signals" aria-label="Готовность подсистем"></div>
@@ -44,10 +44,115 @@
 <h3>Текстовая команда</h3><label for="command-text">Например: съезди к двери и вернись</label><textarea id="command-text" maxlength="1000" rows="3"></textarea><button id="interpret-command">Подготовить план</button><div id="command-plan" class="muted"></div><button class="primary" id="execute-plan" hidden>Выполнить показанный план</button></article>
 <article><h3>Именованное место</h3><label for="place-name">Название места</label><input id="place-name" class="text-input" maxlength="80"><p id="place-coordinate" class="muted">Выберите точку на карте или сохраните текущую позицию</p><label for="place-yaw">Направление, градусы</label><input id="place-yaw" type="number" step="1" value="0"><div class="actions"><button id="capture-place">Взять текущую позицию</button><button id="save-place">Сохранить место</button><button id="new-place" class="secondary">Новое место</button></div><div id="places-list" class="rows"></div>
 <hr><h3>Обучение маршруту</h3><label for="route-name">Название маршрута</label><input id="route-name" class="text-input" maxlength="80"><div class="actions"><button id="capture-waypoint">Добавить текущую остановку</button></div><label for="route-place">Добавить сохранённое место</label><select id="route-place"></select><button id="add-route-place" class="secondary">Добавить место в маршрут</button><div id="route-points" class="rows"></div><div class="actions"><button id="save-route">Сохранить маршрут</button><button id="new-route" class="secondary">Новый маршрут</button></div><p class="muted">Точки — снимки координат. Изменение места не меняет сохранённый маршрут.</p><div id="routes-list" class="rows"></div></article></div></section>
+<section id="bridges" class="page card bridge-guide" hidden aria-label="Подготовка проезда по мостам">
+  <h2>Запись моста</h2>
+  <p>Поставьте робота на ровный старт и возьмите управление. Нажмите «Начать запись», дождитесь статуса «Запись идёт» и медленно проедьте мост с обоих концов через джойстик в разделе «Управление». Камера, лидар и одометрия записываются на Orin. Перед новой съёмкой завершите текущий профиль.</p>
+  <div class="actions"><button id="bridge-record-start" class="primary">Начать запись моста</button><button id="bridge-record-finish" disabled>Завершить и сохранить</button></div>
+  <p id="bridge-record-status" role="status" aria-live="polite">Подключаем статус записи…</p>
+  <p id="bridge-record-directory" class="mono"></p>
+  <p class="muted">Перед завершением остановите робота. Сохранятся rosbag, 3D-облако, база RTAB-Map и 2D-карта. Калибровка проезда и проверка препятствия выполняются после съёмки.</p>
+  <hr>
+  <p>Начните с одного моста. Проверьте проезд в обе стороны и остановку перед предметом высотой около 3 см. Затем испытайте миссию до клетки <strong>4:4</strong> с QR и возвратом.</p>
+  <details open>
+    <summary>1. Подготовить запуск</summary>
+    <div class="bridge-step">
+      <p>На ноутбуке, в каталоге IJKbot, проверьте SSH. Команда должна вывести <code>orin</code>.</p>
+      <pre><code>ssh -o BatchMode=yes orin@orin.local hostname</code></pre>
+      <p>В <code>config/ijk.local.yaml</code> параметр <code>network.remote_ws</code> должен указывать на бортовой каталог со свежей сборкой. Если используете проверенную сборку с предыдущего испытания, она находится в <code>/home/orin/ijk-field-check.megeXw</code>. Ниже этот путь используется в примерах. Обновите пакет миссии на ноутбуке.</p>
+      <pre><code>pixi run -m /home/lev/ros2_jazzy/pixi.toml \
+  colcon build --symlink-install --packages-select brain</code></pre>
+      <p>Для съёмки, воспроизведения и заезда используйте один файл креплений. Если двигали D435 или лидар, сначала проверьте калибровку на ровном полу.</p>
+    </div>
+  </details>
+  <details>
+    <summary>2. Снять пустой мост и подходы</summary>
+    <div class="bridge-step">
+      <p>Поставьте робота в центре стартовой клетки <code>(0.4, 0.4)</code> носом вдоль <code>+X</code>. Запустите съёмку с ноутбука.</p>
+      <pre><code>./ijk --host orin.local mapping --bridge-survey --teleop \
+  --terrain-session "/home/orin/bridge-survey-$(date +%Y%m%d-%H%M%S)" \
+  --sensor-mounts-file /home/orin/.ros/ijk/orin-mapping-mounts.yaml</code></pre>
+      <ul>
+        <li>Освободите мост. Медленно снимите подъём, настил и спуск с обоих концов. Захватите края полосы и ровный пол за мостом. Вернитесь к старту и сравните два наблюдения моста.</li>
+        <li>Измерьте высоту настила, ширину прохода и длину подъёма и спуска. Отметьте точки въезда и выезда на оси моста. В обеих точках весь корпус должен помещаться на ровном полу. Проверьте место для разворота в углу и ракурс камеры внутрь клетки.</li>
+        <li>Остановите робота и сохраните облако в отдельном терминале Orin. Дождитесь <code>success: true</code>. В каталоге сессии нужны <code>cloud.npz</code> и <code>rtabmap.db</code>. Оставьте маппинг включённым до сохранения карты на следующем шаге.</li>
+      </ul>
+      <pre><code>source /opt/ros/jazzy/setup.bash
+source /home/orin/ijk-field-check.megeXw/install/setup.bash
+export ROS_DOMAIN_ID=42 RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+ros2 service call /terrain/capture std_srvs/srv/Trigger '{}'</code></pre>
+    </div>
+  </details>
+  <details>
+    <summary>3. Сохранить карту и собрать профиль</summary>
+    <div class="bridge-step">
+      <h2>Снимок арены</h2>
+      <p>Пока публикуется <code>/map</code>, запустите на Orin <code>ros2 run brain semantic_training</code>. В <code>/training/status</code> должны быть наблюдения <code>yellow_building</code>, <code>blue_building</code>, <code>bridges</code>, <code>river</code> и <code>parking</code>. Если их нет, соберите наблюдения отдельно. Модель фигурки эти метки не публикует.</p>
+      <p>Переведите карту в режим <code>review</code>. Отправьте <code>approve</code> для каждого ориентира с его ячейками, точками осмотра и подписью. Пример для парковки ниже. Перед <code>save</code> проверьте границы арены в <code>map</code>. Результат должен содержать <code>arena.json</code>, <code>occupancy.yaml</code> и изображение карты.</p>
+      <pre><code>ros2 topic pub --once /training/command std_msgs/msg/String \
+  'data: "{\"action\":\"review\"}"'
+ros2 topic pub --once /training/command std_msgs/msg/String \
+  'data: "{\"action\":\"approve\",\"label\":\"parking\",\"cells\":[[1,1]],\"goals\":[[0.4,1.2,0]],\"description\":\"Парковка автомобилей\"}"'
+ros2 topic pub --once /training/command std_msgs/msg/String \
+  'data: "{\"action\":\"save\",\"directory\":\"/tmp/ijk-field/snapshots\"}"'</code></pre>
+      <h2>Поля <code>review.json</code></h2>
+      <dl>
+        <dt><code>floor_anchors</code></dt><dd>Минимум три точки ровного пола, образующие треугольник. Для каждой укажите одни и те же физические точки как пары координат <code>{"map":[x,y,z],"rgbd_map":[x,y,z]}</code>.</dd>
+        <dt><code>lane_polygons</code>, <code>keepout_polygons</code></dt><dd>Проезжая полоса с ровными подходами и запретные зоны у кромок. Вершины записываются парами <code>[x,y]</code> в метрах.</dd>
+        <dt><code>deck_checks</code></dt><dd>По одному контрольному участку настила на мост. Укажите его <code>polygon</code> и измеренную высоту <code>height_m</code> над полом.</dd>
+        <dt><code>crossings</code>, <code>corner_view</code></dt><dd>Для каждого моста укажите <code>id</code>, <code>entry</code> и <code>exit</code> на ровном полу и <code>span_polygon</code> на всю ширину от подъёма до конца спуска. Для угла запишите точку осмотра <code>[x,y,yaw]</code>. Угол задаётся в радианах.</dd>
+        <dt><code>static_surface_polygons</code>, <code>filter_lidar_surface</code></dt><dd>В полигоны внесите только подтверждённые участки пустого ската, записанные стеной на 2D-карте. Фильтр лидара включайте, если ложная стена видна и в живом <code>/scan</code>.</dd>
+        <dt><code>calibration</code></dt><dd><code>residual_m</code> подберите по повторным съёмкам. Предмет в 3 см должен уверенно выходить за допуск. <code>max_pose_error_m</code> возьмите из совмещения карт. Измерьте нижние оценки <code>braking_decel_m_s2</code> и <code>angular_decel_rad_s2</code>, верхнюю задержку <code>reaction_sec</code> (от 0,6 с), проверенную скорость <code>max_speed_m_s</code> (до 0,15 м/с) и запас корпуса <code>footprint_margin_m</code> (от 0,05 м). Проверьте <code>clear_ttl_sec</code> на медленном въезде, когда уже осмотренный участок выходит из поля зрения камеры.</dd>
+      </dl>
+      <p>На Orin укажите в <code>snapshot</code> путь к сохранённому снимку, а в <code>session</code> — путь съёмки. Соберите эталон.</p>
+      <pre><code>ros2 run terrain bridge_snapshot.py build \
+  --arena "$snapshot/arena.json" --review "$snapshot/review.json" \
+  --cloud "$session/cloud.npz" --database "$session/rtabmap.db" \
+  --output "$snapshot/bridge.json"
+ros2 run terrain bridge_snapshot.py preview "$snapshot/bridge.json"</code></pre>
+      <p>При <code>Unobserved cells</code> доснимите участок с другого конца. В RViz проверьте, что <code>/terrain/markers</code> во фрейме <code>map</code> совпадает с полосой и кромками.</p>
+    </div>
+  </details>
+  <details>
+    <summary>4. Проверить RealSense на записях</summary>
+    <div class="bridge-step">
+      <p>Запишите пустой мост в обе стороны и отдельные сцены с предметом около 3 см на въезде, настиле и съезде. Каждый bag начинайте с ровного старта для оценки нулевой высоты. При съёмке предмета остановите ручной подъезд заранее. Записывайте сырые кадры на Orin. Для каждой записи задайте своё имя вместо <code>field-bridge</code>.</p>
+      <pre><code>ros2 bag record -o field-bridge /camera/color/image_raw \
+  /camera/color/camera_info /camera/aligned_depth_to_color/image_raw \
+  /scan /odom /terrain/visual_odom /tf /tf_static</code></pre>
+      <p>Остановите маппинг. В одном терминале Orin запустите воспроизведение с выключенными приводами. Во втором проиграйте нужный bag в том же ROS-домене. RTAB-Map пересчитает наклон и высоту по D435 без IMU.</p>
+      <pre><code>ros2 launch bringup terrain_competition.launch.py replay:=true \
+  enable_lidar:=false enable_motors:=false use_sim_time:=true \
+  map:="$snapshot/occupancy.yaml" bridge_reference:="$snapshot/bridge.json" \
+  sensor_mounts_file:=/home/orin/.ros/ijk/orin-mapping-mounts.yaml</code></pre>
+      <pre><code>ros2 bag play field-bridge --clock --topics /camera/color/image_raw \
+  /camera/color/camera_info /camera/aligned_depth_to_color/image_raw \
+  /scan /odom /tf_static</code></pre>
+      <p>В <code>/terrain/grid</code> сравните подтверждённую поверхность пустого моста и препятствие. В <code>/terrain/status</code> проверьте <code>localized</code>, <code>height_initialized</code> и <code>depth_fresh</code>. Если трекинг теряется или видимая полоса остаётся неизвестной, сначала разберите запись.</p>
+    </div>
+  </details>
+  <details>
+    <summary>5. Выполнить пробную миссию</summary>
+    <div class="bridge-step">
+      <p>Перенесите каталог снимка на ноутбук по тому же абсолютному пути. <code>arena.json</code> ссылается на <code>occupancy.yaml</code> по абсолютному пути, а запуск сверяет контрольные суммы. Завершите съёмку и воспроизведение, верните робота в ту же ровную стартовую позу. На ноутбуке укажите <code>snapshot</code> и запустите миссию.</p>
+      <pre><code>IJKBOT_ARENA_FILE="$snapshot/arena.json" \
+IJKBOT_VICTIM_MODEL_PATH=/home/orin/IJKbot/models/victim_v0/victim_yolo11n.engine \
+./ijk --host orin.local --role all competition --3d \
+  --bridge-reference "$snapshot/bridge.json" \
+  --sensor-mounts-file /home/orin/.ros/ijk/orin-mapping-mounts.yaml</code></pre>
+      <ol>
+        <li>Проверьте локализацию и свежесть глубины. В судейском дашборде получите ответ LLM по ориентиру «мосты». Держите аварийную остановку под рукой.</li>
+        <li>На пустом мосту проверьте выравнивание на въезде, проход по оси, полный съезд и разворот на ровном полу. При остановке смотрите причину в <code>/terrain/status</code>. Подтверждение поверхности отображается в <code>/terrain/grid</code> и <code>/terrain/markers</code>.</li>
+        <li>Поставьте фигурку и QR в углу. Прогон засчитывается, если робот автономно доехал до <code>4:4</code>, прочитал QR и вернулся на старт без касаний.</li>
+        <li>Добавьте второй мост после проверки в обе стороны. Перекройте первый въезд в отдельном прогоне и проверьте, что миссия выбрала запасной мост.</li>
+      </ol>
+      <p class="muted">Если пульт и судейский дашборд используют порт 8080 на одном ноутбуке, запустите пульт на другом порту, например <code>./ijk ui --port 8081</code>.</p>
+    </div>
+  </details>
+</section>
 <section id="bench" class="page card" hidden><p class="eyebrow">Оборудование</p><h2>Стендовые тесты</h2><p class="muted">Изолированный запуск подсистем. Тест моторов с подтверждением вывешенных колёс выполняется через CLI.</p><div class="actions"><button data-start="lidar">Лидар</button><button data-start="camera">Камера</button><button data-start="qr">QR</button><button data-start="driver">Драйвер</button></div><button id="bench-stop" class="secondary">Остановить</button></section>
 <section id="ops" class="page card" hidden><p class="eyebrow">Система</p><h2>Обслуживание</h2><div class="actions"><button id="discover">Поиск робота</button><button data-op="timesync">Синхронизировать время</button><button data-op="wifi">Список Wi-Fi</button></div><section id="maintenance-panel" class="maintenance-panel" aria-label="Ход обслуживания"><div class="cardhead"><h3 id="maintenance-title">Операции обслуживания</h3><strong id="maintenance-state" role="status" aria-live="polite">Ожидание</strong></div><p id="maintenance-summary" aria-live="polite">Выберите действие. Здесь появятся этапы, вывод и результат.</p><p id="maintenance-time" class="muted"></p><pre id="maintenance-output" aria-label="Вывод обслуживания" tabindex="0">Операции ещё не запускались</pre><button id="open-ops-logs" class="secondary">Открыть полный журнал</button></section></section>
 <section id="logs" class="page card" hidden><div class="cardhead"><h2>Журнал</h2><div><button id="pause" class="secondary">Пауза</button> <button id="clear" class="secondary">Очистить</button></div></div><pre id="log"></pre></section>
 <footer><span>IJKbot</span><span>Локальный пульт мобильной платформы</span></footer>
 </main>
 <dialog id="mapping-stop"><h2>Завершить Mapping</h2><p>Сохранить карту перед остановкой?</p><label for="stop-map-name">Имя карты</label><input id="stop-map-name" class="text-input" maxlength="80"><div class="actions"><button id="save-stop">Сохранить и остановить</button><button id="discard-stop" class="secondary">Остановить без сохранения</button><button id="cancel-stop" class="secondary">Продолжить маппинг</button></div><p id="stop-error" role="alert"></p></dialog>
-<script src="/static/app.js?v=graphite-green-7"></script><script src="/static/mission.js?v=graphite-green-7"></script></body></html>
+<script src="/static/app.js?v=graphite-green-8"></script><script src="/static/mission.js?v=graphite-green-7"></script></body></html>

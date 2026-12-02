@@ -26,6 +26,7 @@ from tools.ijk.web.ros_bridge import Bridge
 from tools.ijk.web.services import ControlServices
 from tools.ijk.web.navigation import Navigation
 from tools.ijk.web.camera_capture import CameraCapture
+from tools.ijk.web.bridges import BridgeRecording
 
 ROOT = Path(__file__).resolve().parents[3]
 STATIC = Path(__file__).parent / 'static'
@@ -60,10 +61,14 @@ class ControlCenterServer(ControlServices):
         self.lock = asyncio.Lock()
         self.emergency_lock = asyncio.Lock()
         self.init_services()
+        self.bridge_recording = BridgeRecording(self)
         self.control_clients = set()
         self.app = web.Application(middlewares=[self.origin_guard])
         self.app.add_routes([
             web.get('/', self.index), web.static('/static/', STATIC),
+            web.post('/api/bridges/start', self.bridge_recording.start),
+            web.post('/api/bridges/finish', self.bridge_recording.finish),
+            web.get('/api/bridges/recording', self.bridge_recording.get),
             web.post('/api/mode', self.set_mode),
             web.get('/api/maintenance', self.maintenance_status), web.get('/api/status', self.status), web.post('/api/profile/start', self.start),
             web.post('/api/profile/stop', self.stop), web.post('/api/estop', self.estop),
@@ -519,10 +524,18 @@ class ControlCenterServer(ControlServices):
     async def run_map_saver(self, target):
         if self.mock:
             raise RuntimeError('В mock-режиме /map не публикуется. Для сохранения нужен активный SLAM.')
-        command, _ = build_shell_command([
+        await self.run_map_command([
             'ros2', 'run', 'nav2_map_server', 'map_saver_cli', '-t', '/map',
             '-f', str(target), '--fmt', 'pgm', '--occ', '0.65', '--free', '0.15',
-            '--ros-args', '-p', 'save_map_timeout:=25.0'], repo_dir=ROOT)
+            '--ros-args', '-p', 'save_map_timeout:=25.0',
+        ], 'Не удалось получить /map или сохранить карту. Подробности в журнале.')
+        if self.active_profile == 'mapping' and self.active_options.get('terrain_3d'):
+            await self.run_map_command([
+                'ros2', 'run', 'terrain', 'saved_cloud_preview.py', 'capture', str(target.with_suffix('.yaml')),
+            ], 'Не удалось сохранить 3D-слой RTAB-Map. Подробности в журнале.')
+
+    async def run_map_command(self, args, failure):
+        command, _ = build_shell_command(args, repo_dir=ROOT)
         self.save_proc = await asyncio.create_subprocess_exec(*command, cwd=ROOT,
             env=build_base_environment(self.config.network.domain_id, self.config.network.rmw, self.robot_ip),
             stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
@@ -534,7 +547,7 @@ class ControlCenterServer(ControlServices):
         reader = asyncio.create_task(output())
         try:
             if await proc.wait() != 0:
-                raise RuntimeError('Не удалось получить /map или сохранить карту. Подробности в журнале.')
+                raise RuntimeError(failure)
         finally:
             if proc.returncode is None:
                 with contextlib.suppress(ProcessLookupError): os.killpg(proc.pid, signal.SIGTERM)
@@ -561,11 +574,17 @@ class ControlCenterServer(ControlServices):
                 yaml_file.write_text(yaml.safe_dump(data), encoding='utf-8')
                 if self.estopped: raise asyncio.CancelledError()
                 # Exclusive hard links never overwrite an existing file. YAML is published last.
-                published_image = self.maps.directory / image.name
-                os.link(image, published_image)
-                try: os.link(yaml_file, self.maps.directory / yaml_file.name)
+                preview = yaml_file.with_suffix('.preview.npz')
+                parts = [image, preview, yaml_file] if preview.is_file() else [image, yaml_file]
+                published = []
+                try:
+                    for part in parts:
+                        destination = self.maps.directory / part.name
+                        os.link(part, destination)
+                        published.append(destination)
                 except BaseException:
-                    published_image.unlink()
+                    for destination in published:
+                        destination.unlink()
                     raise
                 job['map_id'] = yaml_file.name
             if job['stop_after']:
