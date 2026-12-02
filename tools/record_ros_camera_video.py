@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import signal
 import time
 from pathlib import Path
 
@@ -84,7 +85,7 @@ def take_photo(topic: str, output: Path) -> int:
             rclpy.spin_once(recorder, timeout_sec=0.5)
     finally:
         recorder.destroy_node()
-        rclpy.shutdown()
+        rclpy.try_shutdown()
     if not recorder.saved:
         raise RuntimeError('No camera frame received within 15 seconds')
     print(f'Saved photo to {output}')
@@ -106,6 +107,10 @@ def main() -> int:
         if args.output.suffix.lower() not in ('.jpg', '.jpeg'):
             parser.error('--photo requires a .jpg output path')
         return take_photo(args.topic, args.output)
+    def handle_term(_signum: int, _frame: object) -> None:
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, handle_term)
     rclpy.init()
     recorder = VideoRecorder(args.topic, args.output, args.fps)
     started = time.monotonic()
@@ -125,7 +130,7 @@ def main() -> int:
     finally:
         recorder.close()
         recorder.destroy_node()
-        rclpy.shutdown()
+        rclpy.try_shutdown()
     if recorder.frames == 0:
         return 1
     print(f'Saved {recorder.frames} frames to {args.output}')

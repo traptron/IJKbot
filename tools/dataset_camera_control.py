@@ -59,10 +59,19 @@ def start() -> dict:
             start_new_session=True, close_fds=True,
         )
     STATE.write_text(json.dumps({'pid': process.pid, 'file': str(path)}))
-    time.sleep(2)
-    if process.poll() is not None:
-        raise RuntimeError(log.read_text(errors='replace')[-1000:] or 'Camera recorder exited')
-    return read_state()
+    for _ in range(72):
+        time.sleep(0.25)
+        if process.poll() is not None:
+            STATE.unlink(missing_ok=True)
+            details = log.read_text(errors='replace')
+            if 'No camera frames received' in details:
+                raise RuntimeError('Нет кадров D435. Сначала запустите профиль Teleop или Camera.')
+            raise RuntimeError(details[-1000:] or 'Camera recorder exited')
+        if path.is_file() and path.stat().st_size > 0:
+            return read_state()
+    process.send_signal(signal.SIGTERM)
+    STATE.unlink(missing_ok=True)
+    raise RuntimeError('No camera frames within 18 seconds; start the camera/Teleop profile first')
 
 
 def stop() -> dict:
