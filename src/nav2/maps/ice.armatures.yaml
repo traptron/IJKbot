@@ -1,0 +1,71 @@
+map: ice.yaml
+frame_id: map
+units: m
+start_xy: [0.13, 0.12]
+pairs:
+  L:
+    approach_xy:
+    - 0.065
+    - 1.65
+    pipes:
+      L1:
+        center_xy:
+        - 0.05
+        - 2.28
+        observed_bounds_xy:
+        - - -0.23
+          - 2.25
+        - - 0.13
+          - 2.43
+        heading_from_approach_rad: 1.595
+      L2:
+        center_xy:
+        - 0.08
+        - 1.02
+        observed_bounds_xy:
+        - - -0.01
+          - 0.98
+        - - 0.36
+          - 1.04
+        heading_from_approach_rad: -1.547
+    animal_observation:
+      xy:
+      - 0.965
+      - 1.671
+      heading_to_pair_rad: -3.1183
+      heading_to_pipe_rad:
+        L1: 2.5543
+        L2: -2.5074
+  R:
+    approach_xy:
+    - 2.46
+    - 1.64
+    pipes:
+      R1:
+        center_xy:
+        - 2.41
+        - 2.29
+        observed_bounds_xy:
+        - - 2.12
+          - 2.26
+        - - 2.5
+          - 2.41
+        heading_from_approach_rad: 1.648
+      R2:
+        center_xy:
+        - 2.51
+        - 0.99
+        observed_bounds_xy:
+        - - 2.3
+          - 0.57
+        - - 2.73
+          - 1.03
+        heading_from_approach_rad: -1.494
+    animal_observation:
+      xy:
+      - 1.532
+      - 1.569
+      heading_to_pair_rad: 0.0764
+      heading_to_pipe_rad:
+        R1: 0.6875
+        R2: -0.5345

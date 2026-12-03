@@ -3,12 +3,21 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 import math
 import time
+from pathlib import Path
+
+import yaml
 from typing import Callable
 
 
 class Phase(StrEnum):
     IDLE = 'idle'
-    TRANSIT = 'transit'
+    TRANSIT = 'to_observation'
+    AIM_ANIMAL = 'aim_animal'
+    WATCH_ANIMAL = 'watch_animal'
+    STAGE = 'to_staging'
+    AIM_ELEMENTS = 'aim_elements'
+    WATCH_ELEMENTS = 'watch_elements'
+    AIM_CLEAN = 'aim_clean'
     BRUSH_MIN = 'brush_min'
     APPROACH = 'approach'
     RAMP_UP = 'ramp_up'
@@ -21,29 +30,9 @@ class Phase(StrEnum):
     ABORT = 'abort'
 
 
-@dataclass(frozen=True)
-class Armature:
-    pipe_cell: str
-    staging_cell: str
-
-    @property
-    def animal_side(self) -> int:
-        """Direction inside the pipe cell: +1 toward increasing row numbers."""
-        return 1 if self.pipe_cell[1] > self.staging_cell[1] else -1
-
-    @property
-    def snow_side(self) -> int:
-        return -self.animal_side
-
-
-# Fixed stations in visit order on the A1..D4 Ice Challenge grid.
-ARMATURES = {
-    1: Armature('A2', 'A3'),
-    2: Armature('A4', 'A3'),
-    3: Armature('D2', 'D3'),
-    4: Armature('D4', 'D3'),
-}
-STATION_BY_CELL = {site.pipe_cell: slot for slot, site in ARMATURES.items()}
+STATION_NAMES = ('L1', 'L2', 'R1', 'R2')
+STATION_BY_CELL = {'A2': 1, 'A4': 2, 'D2': 3, 'D4': 4}
+STATION_IDS = {name: index for index, name in enumerate(STATION_NAMES, 1)}
 
 
 @dataclass(frozen=True)
@@ -53,16 +42,8 @@ class Request:
     station: int | None
     motion: str
     brush: str
-    site: Armature | None = None
-
-    @property
-    def target_cell(self) -> str | None:
-        """Approach ends on the snow side, at the calibrated brush reach."""
-        if self.site and self.phase in (Phase.TRANSIT, Phase.RETREAT):
-            return self.site.staging_cell
-        if self.site and self.phase == Phase.APPROACH:
-            return self.site.pipe_cell
-        return None
+    target_xy: tuple[float, float] | None = None
+    heading_rad: float | None = None
 
 
 @dataclass
@@ -85,7 +66,10 @@ class IceMission:
     """
 
     outputs = {
-        Phase.IDLE: ('hold', 'off'), Phase.TRANSIT: ('to_station', 'off'),
+        Phase.IDLE: ('hold', 'off'), Phase.TRANSIT: ('to_observation', 'off'),
+        Phase.AIM_ANIMAL: ('turn', 'off'), Phase.WATCH_ANIMAL: ('hold', 'off'),
+        Phase.STAGE: ('to_staging', 'off'), Phase.AIM_ELEMENTS: ('turn', 'off'),
+        Phase.WATCH_ELEMENTS: ('hold', 'off'), Phase.AIM_CLEAN: ('turn', 'off'),
         Phase.BRUSH_MIN: ('hold', 'min'), Phase.APPROACH: ('approach', 'keep'),
         Phase.RAMP_UP: ('hold', 'max'), Phase.CLEAN: ('hold', 'keep'),
         Phase.BRUSH_OFF: ('hold', 'off'), Phase.COAST: ('hold', 'off'),
@@ -93,15 +77,22 @@ class IceMission:
         Phase.DONE: ('hold', 'off'), Phase.ABORT: ('hold', 'off'),
     }
 
-    def __init__(self, *, coast_seconds: float, clock: Callable[[], float] = time.monotonic):
+    def __init__(self, *, coast_seconds: float, clock: Callable[[], float] = time.monotonic,
+                 map_path: Path | None = None):
         if not math.isfinite(coast_seconds) or coast_seconds <= 0:
             raise ValueError('Specify measured brush coast time in seconds')
+        if map_path is None:
+            map_path = Path(__file__).resolve().parents[1] / 'nav2/maps/ice.armatures.yaml'
+            if not map_path.is_file():
+                from ament_index_python.packages import get_package_share_directory
+                map_path = Path(get_package_share_directory('nav2')) / 'maps/ice.armatures.yaml'
+        self.map = yaml.safe_load(Path(map_path).read_text())
         self.clock = clock
         self.coast_seconds = coast_seconds
         self.phase = Phase.IDLE
         self.sequence = 0
         self.station = None
-        self.surveys = {i: Survey() for i in ARMATURES}
+        self.surveys = {i: Survey() for i in STATION_IDS.values()}
         self.history = []
         self.feedback_at = -math.inf
         self.feedback = None
@@ -115,8 +106,24 @@ class IceMission:
 
     @property
     def request(self) -> Request:
-        return Request(self.phase, self.sequence, self.station, *self.outputs[self.phase],
-                       site=ARMATURES.get(self.station))
+        motion, brush = self.outputs[self.phase]
+        xy = heading = None
+        if self.phase == Phase.RETURN:
+            xy = self.map['start_xy']
+        elif self.station and motion != 'hold':
+            name = STATION_NAMES[self.station - 1]
+            pair = self.map['pairs'][name[0]]
+            observation = pair['animal_observation']
+            if self.phase in (Phase.TRANSIT, Phase.AIM_ANIMAL):
+                xy = observation['xy']
+                heading = observation['heading_to_pipe_rad'][name]
+            else:
+                xy = pair['approach_xy']
+                heading = pair['pipes'][name]['heading_from_approach_rad']
+                if self.phase == Phase.APPROACH:
+                    xy = (xy[0] + .20 * math.cos(heading), xy[1] + .20 * math.sin(heading))
+        return Request(self.phase, self.sequence, self.station, motion, brush,
+                       tuple(xy) if xy is not None else None, heading)
 
     def brush_state(self, mode: str, speed: float, target: float, ramping: bool):
         """Forward each newly received /brushes/state sample, in receipt order."""
@@ -144,7 +151,8 @@ class IceMission:
         if self.phase in (Phase.IDLE, Phase.DONE, Phase.ABORT):
             return
         if isinstance(station, str):
-            station = STATION_BY_CELL.get(station.strip().upper())
+            key = station.strip().upper()
+            station = STATION_IDS.get(key, STATION_BY_CELL.get(key))
         if station not in self.surveys:
             return
         survey = self.surveys[station]
@@ -155,13 +163,17 @@ class IceMission:
         if gauge is not None:
             survey.gauge = gauge
         if animal is not None:
-            survey.animals.add(animal)
+            if animal:
+                survey.animals.add(animal)
+        self.tick()
 
     def motion_done(self, sequence: int, success: bool):
         self.tick()
         if sequence != self.sequence:
             return
-        following = {Phase.TRANSIT: Phase.BRUSH_MIN, Phase.APPROACH: Phase.RAMP_UP,
+        following = {Phase.TRANSIT: Phase.AIM_ANIMAL, Phase.AIM_ANIMAL: Phase.WATCH_ANIMAL,
+                     Phase.STAGE: Phase.AIM_ELEMENTS, Phase.AIM_ELEMENTS: Phase.WATCH_ELEMENTS,
+                     Phase.AIM_CLEAN: Phase.BRUSH_MIN, Phase.APPROACH: Phase.RAMP_UP,
                      Phase.RETREAT: Phase.TRANSIT, Phase.RETURN: Phase.DONE}
         if self.phase not in following:
             return
@@ -174,6 +186,8 @@ class IceMission:
                 self.station = None
                 next_phase = Phase.RETURN
             else:
+                if self.station in (1, 3):
+                    next_phase = Phase.AIM_CLEAN
                 self.station += 1
         self._enter(next_phase)
 
@@ -191,8 +205,20 @@ class IceMission:
         off = self.feedback == ('off', 0, 0, False)
         minimum = self.feedback == ('running', 10, 10, False)
         working = self.feedback == ('running', 200, 200, False)
-        if self.phase in (Phase.TRANSIT, Phase.COAST, Phase.RETREAT, Phase.RETURN) and not off:
+        if self.outputs[self.phase][1] == 'off' and self.phase != Phase.BRUSH_OFF and not off:
             self.abort('brushes must be disarmed')
+        elif self.phase in (Phase.WATCH_ANIMAL, Phase.WATCH_ELEMENTS):
+            survey = self.surveys[self.station]
+            animal_scan = self.phase == Phase.WATCH_ANIMAL
+            complete = bool(survey.animals) if animal_scan else (
+                bool(survey.letter) and survey.aruco_id is not None and bool(survey.gauge))
+            if complete or elapsed >= 5:
+                if self.station in (1, 3):
+                    self.station += 1
+                    self._enter(Phase.AIM_ANIMAL if animal_scan else Phase.AIM_ELEMENTS)
+                else:
+                    self.station -= 1
+                    self._enter(Phase.STAGE if animal_scan else Phase.AIM_CLEAN)
         elif self.phase == Phase.BRUSH_MIN and minimum:
             self._enter(Phase.APPROACH)
         elif self.phase == Phase.APPROACH and not minimum:
