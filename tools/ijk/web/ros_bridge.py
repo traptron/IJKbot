@@ -130,8 +130,9 @@ class Bridge:
             if command != 'keep':
                 previous = self.telemetry.snapshot()['topics']['brushes']['data'] or {}
                 speed = previous.get('speed', 0)
-                speed = max(0, min(2300, speed + {'plus': 10, 'minus': -10, 'off': -speed}.get(command, 0)))
-                self.telemetry.put('brushes', {'mode': 'running' if speed else 'off', 'speed': speed})
+                speed = max(0, min(200, speed + {'plus': 10, 'minus': -10, 'off': -speed}.get(command, 0)))
+                speed = {'on': 10, 'min': 10, 'max': 200}.get(command, speed)
+                self.telemetry.put('brushes', {'mode': 'running' if speed else 'off', 'speed': speed, 'target': speed, 'ramping': False})
         elif self.node and not self.error:
             self.brush_pub.publish(self.String(data=command))
 

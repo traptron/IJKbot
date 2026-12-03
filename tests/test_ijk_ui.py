@@ -109,7 +109,7 @@ class WebControlTests(unittest.IsolatedAsyncioTestCase):
                 break
             await asyncio.sleep(.05)
         for mode, speed in [('plus', 10), ('plus', 20), ('minus', 10), ('minus', 0), ('plus', 10), ('off', 0), ('plus', 10)]:
-            expected = {'mode': 'running' if speed else 'off', 'speed': speed}
+            expected = {'mode': 'running' if speed else 'off', 'speed': speed, 'target': speed, 'ramping': False}
             await ws.send_json({'type': 'brush', 'mode': mode})
             for _ in range(10):
                 await asyncio.sleep(.02)
@@ -120,7 +120,7 @@ class WebControlTests(unittest.IsolatedAsyncioTestCase):
         await ws.send_json({'type': 'release'})
         await ws.receive_json()
         self.assertEqual(self.center.bridge.telemetry.snapshot()['topics']['brushes']['data'],
-                         {'mode': 'off', 'speed': 0})
+                         {'mode': 'off', 'speed': 0, 'target': 0, 'ramping': False})
 
     async def test_motion_watchdog_and_estop_latch(self):
         ws = await self.control_socket()

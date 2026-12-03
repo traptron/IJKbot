@@ -6,7 +6,7 @@ import time
 import rclpy
 import serial
 from rclpy.node import Node
-from std_msgs.msg import String
+from std_msgs.msg import Float32, String
 
 
 class BrushDriver(Node):
@@ -17,15 +17,22 @@ class BrushDriver(Node):
         ).value
         self.port = None
         self.mode = 'offline'
-        self.speed = 0
+        self.speed = 0.0
+        self.target = 0.0
+        self.last_tick = time.monotonic()
         self.last_keep = self.next_connect = 0.
+        self.speed_pub = self.create_publisher(Float32, '/brushes/speed', 1)
         self.pub = self.create_publisher(String, '/brushes/state', 1)
         self.create_subscription(String, '/brushes/command', self.command, 10)
         self.create_timer(.05, self.tick)
         self.create_timer(.25, self.report)
 
     def report(self):
-        self.pub.publish(String(data=json.dumps({'mode': self.mode, 'speed': self.speed})))
+        self.speed_pub.publish(Float32(data=float(self.speed)))
+        self.pub.publish(String(data=json.dumps({
+            'mode': self.mode, 'speed': round(self.speed, 2), 'target': self.target,
+            'ramping': self.speed != self.target,
+        })))
 
     def exchange(self, command, expected):
         self.port.write((command + '\n').encode('ascii'))
@@ -45,7 +52,8 @@ class BrushDriver(Node):
             self.get_logger().warning(str(error))
         self.port = None
         self.mode = 'offline'
-        self.speed = 0
+        self.speed = self.target = 0.0
+        self.report()
         self.next_connect = time.monotonic() + 1.
 
     def send_speed(self):
@@ -55,18 +63,20 @@ class BrushDriver(Node):
         self.exchange('status', 'STATE ARMED')
 
     def set_speed(self, speed):
-        speed = max(0, min(2300, speed))
-        if speed == 0:
+        target = max(0, min(200, speed))
+        if target == 0:
             self.exchange('stop', 'OK STOP')
+            self.speed = self.target = 0.0
             self.mode = 'off'
         else:
             if self.mode == 'off':
                 self.exchange('arm', 'OK ARM')
-            self.speed = speed
+                self.speed = 10.0
+                self.last_tick = time.monotonic()
+            self.target = max(10, target)
             self.send_speed()
             self.mode = 'running'
-        self.speed = speed
-        self.get_logger().info(f'Щётки: задание {speed}')
+        self.get_logger().info(f'Щётки: цель {self.target}')
         self.report()
 
     def command(self, msg):
@@ -78,9 +88,10 @@ class BrushDriver(Node):
                 self.set_speed(0)
             if msg.data == 'keep':
                 self.last_keep = now
-            elif msg.data in ('plus', 'minus', 'off'):
-                delta = {'plus': 10, 'minus': -10, 'off': -self.speed}[msg.data]
-                self.set_speed(self.speed + delta)
+            elif msg.data in ('on', 'min', 'max', 'plus', 'minus', 'off'):
+                targets = {'on': 10, 'min': 10, 'max': 200, 'off': 0,
+                           'plus': self.target + 10, 'minus': self.target - 10}
+                self.set_speed(targets[msg.data])
                 self.last_keep = now
         except OSError as exc:
             self.disconnect(exc)
@@ -102,12 +113,16 @@ class BrushDriver(Node):
                 if now - self.last_keep >= .35:
                     self.set_speed(0)
                 else:
+                    step = (200 - 10) / 3 * max(0, now - self.last_tick)
+                    delta = self.target - self.speed
+                    self.speed += max(-step, min(step, delta))
                     self.send_speed()
             elif self.mode == 'off' and now >= self.next_connect:
                 self.exchange('status', 'STATE DISARMED')
                 self.next_connect = now + .5
         except OSError as exc:
             self.disconnect(exc)
+        self.last_tick = now
 
 
 def main():

@@ -74,8 +74,8 @@
     const brush=telemetry.topics.brushes;
     const brushData=brush?.data;
     $('#brush-state').textContent=brush?.stale && !state.mock ? 'Нет связи с ESP32' :
-      brushData?.mode==='running' ? `Задание ${brushData.speed} / 2300` :
-      brushData?.mode==='off' || state.mock ? 'Выключены · 0 / 2300' : 'Нет связи с ESP32';
+      brushData?.mode==='running' ? `Задание ${brushData.speed} / 200 · цель ${brushData.target ?? brushData.speed}${brushData.ramping ? " · разгон" : ""}` :
+      brushData?.mode==='off' || state.mock ? 'Выключены · 0 / 200' : 'Нет связи с ESP32';
     const topics=telemetry.topics,drive=topics.diagnostics.data?.sts3215_drive,nav=topics.nav.data||{},container=$('#health-signals');
     container.replaceChildren();
     const signals=[['E-STOP',telemetry.estopped?'активен':'снят',telemetry.estopped],
