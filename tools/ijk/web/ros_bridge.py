@@ -81,7 +81,10 @@ class Bridge:
             from action_msgs.msg import GoalStatusArray
             from action_msgs.srv import CancelGoal
             from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
-            from nav2_msgs.action import NavigateToPose
+            try:
+                from nav2_msgs.action import NavigateToPose
+            except ModuleNotFoundError:
+                NavigateToPose = None
             from lifecycle_msgs.srv import GetState
             from tf2_ros import Buffer, TransformListener
             self.rclpy, self.String, self.Twist, self.Action = rclpy, String, Twist, NavigateToPose
@@ -97,7 +100,7 @@ class Bridge:
             self.probe_pub = self.node.create_publisher(String, '/ijk/web/probe', 10)
             self.tf = Buffer(node=self.node)
             self.listener = TransformListener(self.tf, self.node, spin_thread=False)
-            self.action = ActionClient(self.node, NavigateToPose, '/navigate_to_pose')
+            self.action = ActionClient(self.node, NavigateToPose, '/navigate_to_pose') if NavigateToPose else None
             self.CancelGoal=CancelGoal
             self.cancel_all=self.node.create_client(CancelGoal,'/navigate_to_pose/_action/cancel_goal')
             self.node.create_subscription(Odometry, '/odom', self.odom, qos_profile_sensor_data)
@@ -283,7 +286,7 @@ class Bridge:
                 except Exception: self.nav_states.pop(n,None)
             future.add_done_callback(done)
         old=self.telemetry.snapshot()['topics']['nav']['data'] or {}
-        self.telemetry.put('nav',{'ready':self.action.server_is_ready(),
+        self.telemetry.put('nav',{'ready':bool(self.action and self.action.server_is_ready()),
             'amcl_active':self.nav_states.get('amcl',(False,0))[0] and time.monotonic()-self.nav_states.get('amcl',(False,0))[1]<3,
             'navigator_active':self.nav_states.get('bt_navigator',(False,0))[0] and time.monotonic()-self.nav_states.get('bt_navigator',(False,0))[1]<3,
             'external_goal':old.get('external_goal',False)})
@@ -313,7 +316,7 @@ class Bridge:
             await asyncio.sleep(.05)
 
     async def send_goal(self,pose,feedback):
-        if not self.node or self.error: raise RuntimeError('ROS ActionClient недоступен')
+        if not self.node or self.error or self.action is None: raise RuntimeError('ROS ActionClient недоступен')
         from unique_identifier_msgs.msg import UUID
         goal=self.Action.Goal()
         goal.pose.header.frame_id='map'
@@ -343,7 +346,7 @@ class Bridge:
         # Node.destroy_node does not destroy ActionClient waitables. Leaving one
         # alive retains a DDS participant and its old network interface when the
         # bridge is recreated after discovery on a different network.
-        if hasattr(self,'action'):
+        if getattr(self,'action',None) is not None:
             self.action.destroy()
             del self.action
         if hasattr(self,'listener'):
