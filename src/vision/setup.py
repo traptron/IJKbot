@@ -11,7 +11,8 @@ setup(
         ('share/' + package_name, ['package.xml']),
         ('share/' + package_name + '/launch', [
             'launch/qr_reader.launch.py', 'launch/rpi_qr.launch.py',
-            'launch/zxing_qr.launch.py', 'launch/victim_yolo.launch.py']),
+            'launch/zxing_qr.launch.py', 'launch/victim_yolo.launch.py',
+            'launch/aruco_reader.launch.py']),
         ('share/' + package_name + '/config', [
             'config/qr_reader.yaml', 'config/zxing_qr.yaml', 'config/victim_yolo.yaml']),
     ],
@@ -29,6 +30,7 @@ setup(
             'victim_yolo_node = vision.victim_yolo_node:main',
             'rpi_camera_node = vision.rpi_camera_node:main',
             'city_sign_node = vision.city_sign_node:main',
+            'aruco_reader_node = vision.aruco_reader_node:main',
         ],
     },
 )
