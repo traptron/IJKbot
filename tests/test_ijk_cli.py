@@ -58,6 +58,22 @@ def test_env_pixi_detection():
     assert is_pixi is True
 
 
+def test_halow_dds_datagrams_fit_routed_link_mtu():
+    import xml.etree.ElementTree as ET
+    from tools.ijk.env import unicast_xml
+
+    root = ET.fromstring(unicast_xml('10.42.3.135', '10.42.1.2'))
+    namespace = {'dds': 'https://cdds.io/config'}
+    general = root.find('dds:Domain/dds:General', namespace)
+    message = int(general.find('dds:MaxMessageSize', namespace).text.removesuffix('B'))
+    retransmit = int(general.find('dds:MaxRexmitMessageSize', namespace).text.removesuffix('B'))
+    fragment = int(general.find('dds:FragmentSize', namespace).text.removesuffix('B'))
+    # IPv4 and UDP headers must fit with each DDS datagram on the 1500-byte path.
+    assert max(message, retransmit) + 20 + 8 <= 1500
+    assert 1025 <= fragment
+    assert fragment + 96 <= message
+
+
 def test_runner_stop_mock(monkeypatch):
     cfg = load_config()
     runner = Runner(cfg, mock=True)
@@ -316,6 +332,51 @@ def test_recording_does_not_skip_mock_teleop_hardware(monkeypatch):
         run_local_process=lambda cmd: launches.append(cmd),wait_with_ctrl_c=lambda:None)
     run_teleop(runner,load_config(),web_mode=True,mock=True,record=True)
     assert any('robot.launch.py' in command for command in launches)
+
+
+@pytest.mark.parametrize('returncode', [0, 1])
+def test_teleop_validates_remote_launch_before_start(returncode):
+    from tools.ijk.profiles.teleop import run_teleop
+    from tools.ijk.config import IjkConfig
+    from types import SimpleNamespace
+    commands, launches, waits = [], [], []
+
+    def ssh(command, timeout=5):
+        commands.append(command)
+        code = returncode if '--show-args' in command else 0
+        return subprocess.CompletedProcess(command, code, '', 'description not found' if code else '')
+
+    runner = SimpleNamespace(
+        local=False, robot_ip='192.0.2.2', domain_id=42,
+        is_remote_tmux_running=lambda: False, run_remote_ssh=ssh,
+        start_remote_launch=launches.append, wait_with_ctrl_c=lambda: waits.append(True),
+    )
+    if returncode:
+        with pytest.raises(RuntimeError, match='description not found.*network.remote_ws'):
+            run_teleop(runner, IjkConfig(), web_mode=True)
+        assert not launches and not waits
+    else:
+        run_teleop(runner, IjkConfig(), web_mode=True)
+        assert len(launches) == len(waits) == 1
+    assert '--show-args' in commands[-1]
+
+
+def test_remote_tmux_shell_without_launch_is_not_running(tmp_path, monkeypatch):
+    # Execute the real liveness probe against a shell blocked in read, as left
+    # by a failed remote launch. tmux itself is replaced by a PID lookup.
+    shell = subprocess.Popen(['bash', '-c', 'read'], stdin=subprocess.PIPE)
+    tmux = tmp_path / 'tmux'
+    tmux.write_text(f'#!/bin/sh\necho {shell.pid}\n')
+    tmux.chmod(0o755)
+    monkeypatch.setenv('PATH', str(tmp_path) + os.pathsep + os.environ['PATH'])
+    runner = Runner(load_config(), robot_ip='192.0.2.2')
+    monkeypatch.setattr(runner, 'run_remote_ssh', lambda cmd, timeout=5:
+        subprocess.run(['bash', '-c', cmd], capture_output=True, text=True, timeout=timeout))
+    try:
+        assert not runner.is_remote_tmux_running()
+    finally:
+        shell.terminate()
+        shell.communicate(timeout=3)
 
 @pytest.mark.parametrize('action,handler',[('wifi','run_ops_wifi'),('timesync','run_ops_timesync')])
 def test_maintenance_propagates_failure_exit_code(monkeypatch,action,handler):

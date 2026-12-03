@@ -1,11 +1,11 @@
 network:
   default_user: "orin"
-  mdns_hostname: orin.local
+  mdns_hostname: ""
   mdns_aliases: []
-  domain_id: 174
+  domain_id: 42
   known_hosts:
-    - "10.100.144.245"
-  remote_ws: "/home/orin/ijk-field-check.megeXw"
+    - "10.42.1.2"
+  remote_ws: "/home/orin/IJKbot"
 hardware:
   camera:
     type: "realsense"

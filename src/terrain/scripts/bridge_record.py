@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import time
 
 TOPICS = ['/camera/color/image_raw', '/camera/color/camera_info',
@@ -15,7 +16,11 @@ TOPICS = ['/camera/color/image_raw', '/camera/color/camera_info',
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('directory', type=Path)
-    args = parser.parse_args()
+    argv = sys.argv[1:]
+    if '--ros-args' in argv:
+        from rclpy.utilities import remove_ros_args
+        argv = remove_ros_args()[1:]
+    args = parser.parse_args(argv)
     directory = args.directory
     directory.mkdir(parents=True, exist_ok=True)
     status = directory / 'recording.json'
@@ -59,10 +64,11 @@ def main():
                 if bag.poll() is not None:
                     raise RuntimeError('Запись rosbag остановилась. Проверьте bag.log')
                 time.sleep(.25)
-            report('saving', 'Сохраняем облако, карту и rosbag')
+            report('saving', 'Сохраняем облако RTAB-Map (тайм-аут 35 с)')
             output = run(['ros2', 'service', 'call', '/terrain/capture', 'std_srvs/srv/Trigger', '{}'], 35)
             if 'success=True' not in output and 'success: true' not in output:
                 raise RuntimeError('Облако не сохранено. Проверьте save.log')
+            report('saving', 'Сохраняем карту помещения (тайм-аут 35 с)')
             run(['ros2', 'run', 'nav2_map_server', 'map_saver_cli', '-f', str(directory/'occupancy'),
                  '--ros-args', '-p', 'map_subscribe_transient_local:=true'], 35)
         report('saving', 'Завершаем rosbag')

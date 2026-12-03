@@ -158,7 +158,7 @@ class WebControlTests(unittest.IsolatedAsyncioTestCase):
         await first.receive_json()
         await first.send_json({'type': 'claim'})
         self.assertEqual((await first.receive_json())['type'], 'claimed')
-        self.center.control_seen -= 1
+        self.center.control_seen -= 2
         for _ in range(20):
             if self.center.control_id is None:
                 break
@@ -173,6 +173,34 @@ class WebControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.center.lease_ready())
         await first.close()
         await replacement.close()
+
+    async def test_browser_jitter_keeps_session_but_stops_stale_motion(self):
+        ws = await self.control_socket()
+        for task in self.heartbeat_tasks:
+            task.cancel()
+        await asyncio.gather(*self.heartbeat_tasks, return_exceptions=True)
+        self.center.control_seen -= .7
+        self.center.moving = True
+        self.center.last_command = 0
+        await asyncio.sleep(.2)
+        self.assertIsNotNone(self.center.control_id)
+        self.assertTrue(self.center.lease_ready())
+        self.assertFalse(self.center.moving)
+        self.assertEqual(self.published[-1], (0, 0, False))
+        await ws.close()
+
+    async def test_guard_status_jitter_and_token_validation(self):
+        from unittest.mock import patch
+        await self.control_socket()
+        token = self.center.lease_token
+        sample = {'age_s': .8, 'data': {'state': 'armed', 'token': token}}
+        with patch.object(self.center.bridge.telemetry, 'snapshot', return_value={'topics': {'guard': sample}}):
+            self.assertTrue(self.center.lease_ready())
+            sample['age_s'] = 1.6
+            self.assertFalse(self.center.lease_ready())
+            sample['age_s'] = .8
+            sample['data']['token'] = 'another-session'
+            self.assertFalse(self.center.lease_ready())
 
     async def test_profile_lifecycle_and_log_stream(self):
         self.center.command = lambda parts: [sys.executable, '-u', '-c',

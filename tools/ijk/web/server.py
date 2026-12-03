@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import signal
+import shlex
 import subprocess
 import sys
 import time
@@ -24,7 +25,7 @@ from tools.ijk.env import configure_cyclonedds, build_shell_command, build_base_
 from tools.ijk.web.maps import MapCatalog
 from tools.ijk.runner import Runner
 from tools.ijk.web.ros_bridge import Bridge
-from tools.ijk.web.services import ControlServices
+from tools.ijk.web.services import ControlServices, BROWSER_HEARTBEAT_TIMEOUT_S
 from tools.ijk.web.navigation import Navigation
 from tools.ijk.web.camera_capture import CameraCapture
 from tools.ijk.web.bridges import BridgeRecording
@@ -86,6 +87,7 @@ class ControlCenterServer(ControlServices):
             web.post('/api/maps/save', self.save_map),
             web.get('/api/jobs/{job_id}', self.get_job),
             web.get('/api/camera/recording', self.camera_recording_status),
+            web.get('/api/ups', self.ups_status),
             web.post('/api/camera/recording/{action:start|stop|photo}', self.camera_recording_action),
             web.get('/api/yolo/preview', self.yolo_preview_status),
             web.post('/api/yolo/preview', self.yolo_preview_configure),
@@ -185,6 +187,33 @@ class ControlCenterServer(ControlServices):
                                       **await asyncio.to_thread(self.camera_capture.action, 'status')})
         except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
             raise web.HTTPServiceUnavailable(text=str(exc)) from exc
+
+    async def ups_status(self, request):
+        if self.mock or self.local or not self.robot_ip:
+            return web.json_response({'available': False})
+        script = (
+            'import json, sys, time; '
+            'sys.path.insert(0, "UPS_Power_Module_C"); '
+            'from ina219 import INA219; '
+            'sensor = INA219(addr=0x41); time.sleep(0.3); '
+            'voltage = sensor.getBusVoltage_V(); '
+            'current = sensor.getCurrent_mA() / 1000; '
+            'print(json.dumps({"voltage": voltage, "current": current, '
+            '"power": sensor.getPower_W(), '
+            '"percentage": max(0, min(100, (voltage - 9) / 3.6 * 100))}))'
+        )
+        try:
+            result = await asyncio.to_thread(
+                subprocess.run,
+                ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=3',
+                 f'{self.config.network.default_user}@{self.robot_ip}', 'python3', '-c',
+                 shlex.quote(script)],
+                capture_output=True, text=True, timeout=5, check=True,
+            )
+            data = json.loads(result.stdout)
+            return web.json_response({'available': True, **data})
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return web.json_response({'available': False})
 
     async def camera_recording_action(self, request):
         if self.local or not self.robot_ip:
@@ -704,6 +733,9 @@ class ControlCenterServer(ControlServices):
                     data = json.loads(msg.data)
                     if data.get('type') == 'estop':
                         await self.emergency_stop()
+                    elif data.get('type') == 'relaxed':
+                        self.lease_relaxed = bool(data.get('enabled'))
+                        await self.log('Подтверждение управляющей сессии '+('отключено: джойстик всегда разблокирован' if self.lease_relaxed else 'включено'))
                     elif data.get('type') == 'claim':
                         try: await self.claim_control(ws)
                         except ValueError as exc: await ws.send_json({'type':'error','message':str(exc)})
@@ -716,7 +748,7 @@ class ControlCenterServer(ControlServices):
                         else:
                             await ws.send_json({'type':'released'})
                     elif data.get('type') == 'twist' and not self.estopped:
-                        if self.teleop_client is not ws or time.monotonic()-self.control_seen>.35:
+                        if self.teleop_client is not ws or time.monotonic()-self.control_seen>BROWSER_HEARTBEAT_TIMEOUT_S:
                             await ws.send_json({'type':'error','message':'Возьмите управление и поддерживайте heartbeat'})
                             continue
                         v, w = float(data['v']), float(data['w'])

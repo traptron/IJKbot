@@ -65,6 +65,19 @@ def run_teleop(
                     f"На борту {runner.robot_ip} недоступен ROS workspace "
                     f"или порт приводов {config.hardware.motors_port}. Проверьте SSH, сборку и права на порт."
                 )
+            # Resolve launch dependencies without creating nodes or opening UART.
+            check = runner.run_remote_ssh(
+                'bash -c ' + quote(
+                    f'source /opt/ros/jazzy/setup.bash && source {setup} && '
+                    'ros2 launch bringup robot.launch.py --show-args'
+                ), timeout=15,
+            )
+            if check.returncode != 0:
+                details = (check.stderr or check.stdout).strip()
+                raise RuntimeError(
+                    f'Не удалось проверить robot.launch.py в {config.network.remote_ws}: '
+                    f'{details}. Проверьте network.remote_ws и сборку пакетов на роботе.'
+                )
             print(f"[teleop] Запуск драйвера на борту ({runner.robot_ip})...")
             remote_launch = (
                 f"ros2 launch bringup robot.launch.py "

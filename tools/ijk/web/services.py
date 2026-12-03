@@ -16,6 +16,12 @@ from tools.ijk.web.navigation import Navigation
 from tools.ijk.web import commands
 
 
+# Session loss latches control; tolerate Wi-Fi jitter here while command and
+# driver watchdogs independently stop motion when velocity commands disappear.
+BROWSER_HEARTBEAT_TIMEOUT_S = 1.5
+GUARD_FRESHNESS_TIMEOUT_S = 1.5
+
+
 class ControlServices:
     def init_services(self):
         self.annotations=Annotations(self.maps)
@@ -26,6 +32,7 @@ class ControlServices:
         self.control_seen=0.
         self.control_broken=False
         self.was_armed=False
+        self.lease_relaxed=False
         self.lease_seq=0
         self.probe_seq=0
         self.confirmed=None
@@ -51,7 +58,7 @@ class ControlServices:
         if not self.control_id or request.headers.get('X-Control-Id')!=self.control_id:
             raise web.HTTPForbidden(text='Сначала возьмите управление в этой вкладке')
         if self.estopped: raise web.HTTPConflict(text='Аварийная остановка активна')
-        if self.teleop_client is None or time.monotonic()-self.control_seen>.35:
+        if self.teleop_client is None or time.monotonic()-self.control_seen>BROWSER_HEARTBEAT_TIMEOUT_S:
             raise web.HTTPConflict(text='Нет свежей управляющей сессии')
 
     def lease_ready(self):
@@ -59,7 +66,7 @@ class ControlServices:
         if task is not None and task.done():return False
         sample=self.bridge.telemetry.snapshot()['topics']['guard']
         data=sample['data'] or {}
-        return (not self.control_broken and sample['age_s'] is not None and sample['age_s']<.3
+        return (not self.control_broken and sample['age_s'] is not None and sample['age_s']<GUARD_FRESHNESS_TIMEOUT_S
                 and data.get('state')=='armed' and data.get('token')==self.lease_token)
 
     def driver_reason(self,topics):
@@ -76,6 +83,7 @@ class ControlServices:
             if not (self.robot_ip or self.local): return 'Робот не найден. Выполните поиск.'
             if not self.bridge.node: return 'ROS-мост недоступен'
         if self.link_task and not self.link_task.done(): return 'Дождитесь завершения теста связи'
+        if self.lease_relaxed: return None
         if self.control_broken: return 'Управляющая сессия потеряна. Возьмите управление снова.'
         if not self.lease_ready():
             if self.mock: return 'Ожидаем готовности симуляции'
@@ -138,7 +146,7 @@ class ControlServices:
             'manual_drive_reason':manual_drive_reason,
             'autonomy_ready':self.active_profile=='navigate' and self.autonomous_reason() is None,
             'control':{'owned':self.control_id is not None,'ready':self.lease_ready(),'error':control_error,
-                'broken':self.control_broken,'browser_age_s':None if not self.control_id else time.monotonic()-self.control_seen},
+                'broken':self.control_broken,'relaxed':self.lease_relaxed,'browser_age_s':None if not self.control_id else time.monotonic()-self.control_seen},
             'localization_confirmed':bool(self.confirmed and self.confirmed[0]==id(self.proc))})
         return result
 
@@ -150,8 +158,13 @@ class ControlServices:
             self.probe_seq+=1;self.bridge.probe(self.probe_seq)
             if self.control_id:
                 self.lease_seq+=1
-                if time.monotonic()-self.control_seen>.3:
+                if time.monotonic()-self.control_seen>BROWSER_HEARTBEAT_TIMEOUT_S:
                     await self.release_control(self.teleop_client, 'Потеря heartbeat управляющего браузера')
+                elif self.lease_relaxed and not self.estopped:
+                    if self.control_broken or (self.was_armed and not self.lease_ready()):
+                        self.rearm();self.control_broken=False
+                    self.bridge.lease('heartbeat' if self.was_armed else 'arm',self.lease_token,self.lease_seq)
+                    if self.lease_ready():self.was_armed=True
                 elif not self.control_broken and not self.estopped:
                     self.bridge.lease('heartbeat' if self.was_armed else 'arm',self.lease_token,self.lease_seq)
                     if self.lease_ready():self.was_armed=True

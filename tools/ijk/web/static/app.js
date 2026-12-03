@@ -27,14 +27,14 @@ async function api(path,data={}) {
   return response.json();
 }
 async function get(path) { const response=await fetch(path); if (!response.ok) throw new Error(await response.text()); return response.json(); }
-let controlId=null, controlLeaseReady=false, manualDriveReason=null, pendingClaim=false;
+let relaxedLease=localStorage.getItem('ijk.relaxed')==='1', controlId=null, controlLeaseReady=false, manualDriveReason=null, pendingClaim=false;
 let state={}, catalog=[], requestBusy=false, saving=false, teleop, pointer=null, x=0,y=0, paused=false;
 let cameraState={available:false,recording:false}, cameraBusy=false;
 let watchedJob=null, handledJobs=new Set(settings.seenJob?[settings.seenJob]:[]);
 const wsUrl=path=>`${location.protocol==='https:'?'wss':'ws'}://${location.host}${path}`;
 function connectTeleop() {
   teleop=new WebSocket(wsUrl('/ws/teleop'));
-  teleop.onopen=()=>{updateControls();if(pendingClaim){pendingClaim=false;teleop.send(JSON.stringify({type:'claim'}));}};
+  teleop.onopen=()=>{teleop.send(JSON.stringify({type:'relaxed',enabled:relaxedLease}));updateControls();if(pendingClaim){pendingClaim=false;teleop.send(JSON.stringify({type:'claim'}));}};
   teleop.onmessage=event=>{
     const message=JSON.parse(event.data);
     if(message.type==='claimed'){controlId=message.control_id;notice();}
@@ -67,7 +67,7 @@ function driveBlockReason() {
   if(!state.mock&&state.local===false&&!state.robot_ip)return 'Робот не найден. Выполните поиск.';
   if(!controlId)return 'Нажмите «Взять управление», чтобы включить джойстик';
   if(manualDriveReason)return manualDriveReason;
-  if(!controlLeaseReady)return 'Ожидаем подтверждения управляющей сессии';
+  if(!controlLeaseReady&&!relaxedLease)return 'Ожидаем подтверждения управляющей сессии';
   if(!state.mock&&!state.ros_available)return 'ROS-мост недоступен';
   return '';
 }
@@ -390,3 +390,5 @@ async function bridgeRecordingAction(operation){
 $('#bridge-record-start').onclick=()=>bridgeRecordingAction('start');
 $('#bridge-record-finish').onclick=()=>bridgeRecordingAction('finish');
 refreshBridgeRecording();
+
+{const t=$('#relaxed-lease');if(t){t.checked=relaxedLease;t.onchange=()=>{relaxedLease=t.checked;localStorage.setItem('ijk.relaxed',relaxedLease?'1':'0');if(teleop?.readyState===WebSocket.OPEN)teleop.send(JSON.stringify({type:'relaxed',enabled:relaxedLease}));updateControls();};}}

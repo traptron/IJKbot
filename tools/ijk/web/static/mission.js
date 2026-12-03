@@ -53,6 +53,23 @@
     const samples=rtts.map(v=>v.ms).sort((a,b)=>a-b);
     setText('#browser-link',`Браузер ↔ сервер: RTT p50 ${fmt(samples[Math.floor(samples.length/2)])} мс · p95 ${fmt(samples[Math.max(0,Math.ceil(samples.length*.95)-1)])} мс · переподключений ${reconnects} · ответов ${samples.length}`);
   },500);
+  async function refreshUps(){
+    const container=$('#ups-data');
+    try{
+      const response=await fetch('/api/ups', {cache:'no-store'});
+      if(!response.ok)throw new Error('ИБП недоступен');
+      const ups=await response.json();
+      container.replaceChildren();
+      if(!ups.available){row(container,'ИБП','нет данных',true);return;}
+      row(container,'Заряд',`${fmt(ups.percentage)} %`);
+      row(container,'Напряжение',`${fmt(ups.voltage)} В`);
+      row(container,'Ток',`${fmt(ups.current)} А`);
+      row(container,'Мощность',`${fmt(ups.power)} Вт`);
+      row(container,'Состояние',ups.current>0?'зарядка':ups.current<0?'разрядка':'нет тока');
+    }catch(error){container.replaceChildren();row(container,'ИБП','нет данных',true);}
+  }
+  async function pollUps(){await refreshUps();setTimeout(pollUps,5000);}
+  pollUps();
   function renderSignals(){
     const topics=telemetry.topics,drive=topics.diagnostics.data?.sts3215_drive,nav=topics.nav.data||{},container=$('#health-signals');
     container.replaceChildren();
