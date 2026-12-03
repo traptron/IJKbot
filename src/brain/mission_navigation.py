@@ -134,14 +134,8 @@ class MissionNavigation:
                 safe = all((math.floor(p.pose.position.x / .8), math.floor(p.pose.position.y / .8))
                            not in self.wrapper.sm.blocked_cells for p in poses)
                 if victim:
-                    vx, vy = victim.position[:2]
-                    for a, b in zip(poses, poses[1:]):
-                        ax, ay = a.pose.position.x, a.pose.position.y
-                        dx, dy = b.pose.position.x-ax, b.pose.position.y-ay
-                        square_length = dx*dx+dy*dy
-                        fraction = max(0., min(1., ((vx-ax)*dx+(vy-ay)*dy)/square_length)) if square_length else 0.
-                        if math.hypot(ax+fraction*dx-vx, ay+fraction*dy-vy) < .32:
-                            safe = False
+                    from brain.target_approach import path_clear_of_target
+                    safe = safe and path_clear_of_target(poses, victim.position)
                 done(length if result.status == 4 and poses and math.isfinite(length) and safe else None)
             except Exception:
                 done(None)

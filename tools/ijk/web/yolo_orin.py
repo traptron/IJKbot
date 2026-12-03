@@ -16,7 +16,14 @@ class OrinYoloPreview:
         self.domain_id = config.network.domain_id
         self.remote_ws = config.network.remote_ws
         self.preview_ws = f'{self.remote_ws}-yolo-preview'
-        self.model_path = str(PurePosixPath(self.remote_ws) / 'models/victim_trial/best.onnx')
+        self.model_path = str(PurePosixPath(self.remote_ws).parent /
+                              'ijkbot-datasets/evacuation_models_20261203/weights/dolls_best.onnx')
+
+    @staticmethod
+    def model_input_size(model_path: str) -> int:
+        # The field dolls export has a fixed 768x768 ONNX input.
+        path = PurePosixPath(model_path)
+        return 768 if path.name == 'dolls_best.onnx' and path.parent.parent.name == 'evacuation_models_20261203' else 640
 
     def _ssh(self, command: str) -> subprocess.CompletedProcess:
         if not self.robot_ip:
@@ -44,7 +51,8 @@ class OrinYoloPreview:
         runtime = (f'source /opt/ros/jazzy/setup.bash && source {setup} && '
                    f'export ROS_DOMAIN_ID={self.domain_id} && '
                    f'export PYTHONPATH={python_dir}:"${{PYTHONPATH:-}}" && '
-                   f'exec ros2 run vision navigation_camera --ros-args -p model_path:={shlex.quote(str(path))}')
+                   f'exec ros2 run vision navigation_camera --ros-args -p model_path:={shlex.quote(str(path))} '
+                   f'-p input_size:={self.model_input_size(str(path))}')
         launch = shlex.join(['bash', '-lc', runtime])
         command = (f'set -e; test -f {shlex.quote(str(path))}; '
                    'tmux kill-session -t ijk-yolo-preview 2>/dev/null || true; '
@@ -61,3 +69,24 @@ class OrinYoloPreview:
     def stop(self) -> dict:
         self._ssh('tmux kill-session -t ijk-yolo-preview 2>/dev/null || true')
         return {'stopped': True}
+
+    def start_target_detector(self) -> None:
+        setup = shlex.quote(str(PurePosixPath(self.preview_ws) / 'install/setup.bash'))
+        python_dir = shlex.quote(str(PurePosixPath(self.preview_ws) / 'python'))
+        backend = 'opencv' if PurePosixPath(self.model_path).suffix.lower() == '.onnx' else 'auto'
+        check = shlex.quote(
+            'import inspect; from vision.victim_yolo_node import VictimYoloNode; '
+            'assert "/vision/targets" in inspect.getsource(VictimYoloNode), '
+            '"Обновите и пересоберите vision в IJKbot-yolo-preview на Orin"')
+        runtime = (f'source /opt/ros/jazzy/setup.bash && source {setup} && '
+                   f'export ROS_DOMAIN_ID={self.domain_id} && '
+                   f'export PYTHONPATH={python_dir}:"${{PYTHONPATH:-}}" && '
+                   f'python3 -c {check} && '
+                   'exec ros2 run vision victim_yolo_node --ros-args '
+                   f'-p model_path:={shlex.quote(self.model_path)} -p backend:={backend} '
+                   f'-p input_size:={self.model_input_size(self.model_path)}')
+        command = ('set -e; '
+                   f'test -f {shlex.quote(self.model_path)}; '
+                   'tmux kill-session -t ijk-yolo-target 2>/dev/null || true; '
+                   f'tmux new-session -d -s ijk-yolo-target {shlex.quote(shlex.join(["bash", "-lc", runtime]))}')
+        self._ssh(command)

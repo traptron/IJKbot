@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from math import isfinite
@@ -184,6 +185,7 @@ class VictimYoloNode(Node):
         )
 
         self._obs_pub = self.create_publisher(String, str(params['observations_topic']), 10)
+        self._target_pub = self.create_publisher(String, '/vision/targets', 10)
         self._health_pub = self.create_publisher(String, '/vision/person_detector/status', 10)
         self._snap_pub = self.create_publisher(CompressedImage, str(params['victim_snapshot_topic']), 10)
 
@@ -427,6 +429,10 @@ class VictimYoloNode(Node):
         if (attempt_id == self._last_publish_attempt
                 and now - self._last_publish_at < self._publish_cooldown):
             return
+        self._target_pub.publish(String(data=json.dumps({
+            'label': 'victim', 'frame_id': 'map', 'stamp': _stamp_to_sec(color_msg.header.stamp),
+            'position': list(map_xyz), 'confidence': float(result.best_victim.confidence),
+        })))
         try:
             outputs = self._pipeline.build_outputs(bgr, result, attempt_id=attempt_id)
         except ValueError as exc:

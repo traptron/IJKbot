@@ -176,9 +176,6 @@ def run_navigate(
     # 2. RViz locally
     with tempfile.TemporaryDirectory(prefix='ijk-navigate-rviz-') as directory:
         if rviz:
-            if map_file.with_suffix('.preview.npz').is_file():
-                runner.run_local_process(['ros2', 'run', 'terrain', 'saved_cloud_preview.py',
-                                          'publish', str(map_file.resolve())])
             state = REPO_DIR / 'src/nav2/rviz/nav2_default_view.rviz'
             if depth_navigation:
                 state = camera_rviz_config(state, Path(directory) / 'navigate.rviz')

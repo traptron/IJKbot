@@ -30,6 +30,7 @@ from tools.ijk.web.navigation import Navigation
 from tools.ijk.web.camera_capture import CameraCapture
 from tools.ijk.web.bridges import BridgeRecording
 from tools.ijk.web.yolo_orin import OrinYoloPreview
+from tools.ijk.web.target_approach import TargetApproach
 
 ROOT = Path(__file__).resolve().parents[3]
 STATIC = Path(__file__).parent / 'static'
@@ -66,11 +67,15 @@ class ControlCenterServer(ControlServices):
         self.lock = asyncio.Lock()
         self.emergency_lock = asyncio.Lock()
         self.init_services()
+        self.target_approach = TargetApproach(self)
         self.bridge_recording = BridgeRecording(self)
         self.control_clients = set()
         self.app = web.Application(middlewares=[self.origin_guard])
         self.app.add_routes([
             web.get('/', self.index), web.static('/static/', STATIC),
+            web.get('/api/targets/approach', self.target_approach.status),
+            web.post('/api/targets/approach', self.target_approach.start),
+            web.post('/api/targets/cancel', self.target_approach.cancel),
             web.post('/api/bridges/start', self.bridge_recording.start),
             web.post('/api/bridges/finish', self.bridge_recording.finish),
             web.get('/api/bridges/recording', self.bridge_recording.get),
@@ -118,6 +123,7 @@ class ControlCenterServer(ControlServices):
     async def on_cleanup(self, app):
         self.estopped = True
         self.bridge.publish(emergency=True)
+        await self.target_approach.close()
         self.bridge.publish()
         self.bridge.lease('stop', self.lease_token or '', self.lease_seq)
         await self.navigation.close()
@@ -329,6 +335,8 @@ class ControlCenterServer(ControlServices):
 
     async def run_process(self, name, parts, job=None):
         async with self.lock:
+            if self.target_approach.busy():
+                raise web.HTTPConflict(text='Сначала отмените тест подъезда YOLO')
             if job is None and self.maintenance_job and self.maintenance_job['state']=='running':
                 raise web.HTTPConflict(text='Дождитесь операции обслуживания')
             if self.navigation.busy() or self.navigation.cancel_uncertain:
@@ -468,6 +476,7 @@ class ControlCenterServer(ControlServices):
 
     async def stop(self, request):
         self.bridge.publish(emergency=True)
+        await self.target_approach.close()
         await self.navigation.interrupt('cancelled', 'Профиль остановлен')
         if self.save_task and not self.save_task.done():
             raise web.HTTPConflict(text='Дождитесь сохранения карты или используйте E-STOP')
@@ -484,6 +493,7 @@ class ControlCenterServer(ControlServices):
         self.moving = False
         self.bridge.publish()
         self.bridge.publish(emergency=True)
+        await self.target_approach.close()
         async with self.emergency_lock:
             self.bridge.lease('stop', self.lease_token or '', self.lease_seq)
             await self.navigation.interrupt('cancelled','E-STOP')

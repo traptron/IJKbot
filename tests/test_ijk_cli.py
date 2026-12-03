@@ -523,7 +523,7 @@ def test_navigate_requires_an_explicit_ramp_profile_request(monkeypatch, tmp_pat
     assert ('max_linear_velocity:=0.05' in args) is surveyed_ramp
 
 
-def test_navigate_displays_the_saved_colored_map(monkeypatch, tmp_path):
+def test_navigate_does_not_publish_saved_map_preview(monkeypatch, tmp_path):
     from tools.ijk.profiles import navigate
 
     map_file = tmp_path / 'field.yaml'
@@ -534,7 +534,7 @@ def test_navigate_displays_the_saved_colored_map(monkeypatch, tmp_path):
     monkeypatch.setattr(runner, 'run_local_process', commands.append)
     monkeypatch.setattr(runner, 'wait_with_ctrl_c', lambda: None)
     navigate.run_navigate(runner, runner.config, map_name=str(map_file), mock=True)
-    assert ['ros2', 'run', 'terrain', 'saved_cloud_preview.py', 'publish', str(map_file)] in commands
+    assert not any('saved_cloud_preview.py' in command for command in commands)
 
 
 def test_navigate_camera_uses_a_single_compressed_view(monkeypatch, tmp_path):

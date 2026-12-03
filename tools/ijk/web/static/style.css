@@ -1074,7 +1074,10 @@ header .danger{margin-left:0}
 @media(max-width:700px){.estop-label{display:none}.estop-short{display:inline}}
 
 /* YOLO dataset inspection in the existing bench page. */
-.yolo-preview{margin-top:28px}
+.vision-workspace>.card{margin-bottom:24px}
+.vision-workspace .card{min-width:0}
+.vision-workspace .yolo-controls{display:flex;flex-wrap:wrap}
+.vision-workspace .yolo-buttons{flex-wrap:wrap;white-space:normal}
 .yolo-preview .cardhead{align-items:center;gap:12px}
 .yolo-preview .cardhead h3{margin:2px 0 0}
 .yolo-preview .badge{white-space:nowrap}

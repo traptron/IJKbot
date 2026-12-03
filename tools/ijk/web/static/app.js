@@ -170,7 +170,7 @@ function updateControls() {
   const invalidMap=settings.profile==='navigate'&&!catalog.some(map=>map.id===settings.profiles.navigate.map&&map.valid);
   $('#start-profile').disabled=busy||active||!!state.estopped||invalidMap;
   $('#start-profile').textContent=requestBusy?'Выполняется…':`Запустить ${names[settings.profile]}`;
-  $('#stop-profile').disabled=busy||!active;$('#bench-stop').disabled=busy||!active;
+  $('#stop-profile').disabled=busy||!active;$('#bench-stop').disabled=busy||!active;$('#vision-stop').disabled=busy||!active;
   $$('[data-start]').forEach(b=>b.disabled=busy||active||!!state.estopped);
   $('#brush-panel').hidden=state.active_profile!=='teleop';
   $$('[data-brush]').forEach(button=>button.disabled=button.dataset.brush!=='off' &&
@@ -281,7 +281,7 @@ function requestStop(){
   }else stopNow();
 }
 async function stopNow(){await act(async()=>{state.process_state='stopping';displayState();await api('/api/profile/stop');$('#mapping-stop').close();},'Останавливаем профиль…','Профиль остановлен');}
-$('#stop-profile').onclick=requestStop;$('#bench-stop').onclick=requestStop;
+$('#stop-profile').onclick=requestStop;$('#bench-stop').onclick=requestStop;$('#vision-stop').onclick=requestStop;
 $('#cancel-stop').onclick=()=>$('#mapping-stop').close();
 $('#discard-stop').onclick=stopNow;
 $('#save-stop').onclick=()=>saveMap($('#stop-map-name').value,true);
@@ -330,7 +330,7 @@ async function runMaintenance(action){
 $('#discover').onclick=()=>runMaintenance('discovery');
 $$('[data-op]').forEach(b=>b.onclick=()=>runMaintenance(b.dataset.op));
 $('#open-ops-logs').onclick=()=>document.querySelector('[data-tab="logs"]').click();
-const pageCopy={control:['Управление','Ручное движение и настройки запуска'],maps:['Карты','Сохранённые пространства для навигации'],health:['Состояние','Приводы, датчики и качество связи'],routes:['Места и маршруты','Точки назначения на выбранной карте'],bridges:['Мосты','Съёмка, профиль поверхности и пробный заезд'],bench:['Стенд','Проверка отдельных подсистем'],ops:['Обслуживание','Подключение и настройки системы'],logs:['Журнал','События и вывод процессов']};
+const pageCopy={control:['Управление','Ручное движение и настройки запуска'],maps:['Карты','Сохранённые пространства для навигации'],health:['Состояние','Приводы, датчики и качество связи'],routes:['Места и маршруты','Точки назначения на выбранной карте'],vision:['YOLO и OpenCV','Камера, распознавание объектов и тест подъезда'],bridges:['Мосты','Съёмка, профиль поверхности и пробный заезд'],bench:['Стенд','Проверка отдельных подсистем'],ops:['Обслуживание','Подключение и настройки системы'],logs:['Журнал','События и вывод процессов']};
 const mobileNavigation=matchMedia('(max-width:900px)');
 function syncNavigation(){document.querySelector('.sidebar').toggleAttribute('inert',mobileNavigation.matches&&!document.body.classList.contains('nav-open'));}
 mobileNavigation.addEventListener('change',syncNavigation);syncNavigation();
@@ -399,3 +399,38 @@ $('#bridge-record-finish').onclick=()=>bridgeRecordingAction('finish');
 refreshBridgeRecording();
 
 {const t=$('#relaxed-lease');if(t){t.checked=relaxedLease;t.onchange=()=>{relaxedLease=t.checked;localStorage.setItem('ijk.relaxed',relaxedLease?'1':'0');if(teleop?.readyState===WebSocket.OPEN)teleop.send(JSON.stringify({type:'relaxed',enabled:relaxedLease}));updateControls();};}}
+
+let targetRequestBusy=false;
+async function targetAction(path){
+  if(targetRequestBusy)return;
+  targetRequestBusy=true;
+  try{
+    const result=await api(path,{distance_m:Number($('#target-distance').value),target_class:$('#target-class').value});
+    $('#target-status').textContent=result.message;
+  }catch(error){notice(error.message);}
+  finally{targetRequestBusy=false;}
+}
+$('#target-start').onclick=()=>targetAction('/api/targets/approach');
+$('#target-cancel').onclick=()=>targetAction('/api/targets/cancel');
+async function pollTargetApproach(){
+  try{
+    const result=await get('/api/targets/approach');
+    $('#target-status').textContent=result.message;
+    const busy=['starting','searching','planning','approaching'].includes(result.state);
+    const select=$('#target-class');
+    const classes=result.classes||[];
+    if(JSON.stringify([...select.options].map(option=>option.value))!==JSON.stringify(classes)){
+      const previous=select.value;
+      select.replaceChildren(...classes.map(label=>new Option(label,label)));
+      if(classes.includes(previous))select.value=previous;
+    }
+    select.disabled=busy||targetRequestBusy||!classes.length;
+    $('#target-class-info').textContent=classes.length===1
+      ? 'Текущая модель и RGB-D детектор поддерживают один класс — '+classes[0]
+      : 'Выберите класс для следующего теста подъезда.';
+    $('#target-start').disabled=busy||targetRequestBusy||!classes.length;
+    $('#target-cancel').disabled=!busy||targetRequestBusy;
+  }catch(error){$('#target-status').textContent=error.message;}
+  setTimeout(pollTargetApproach,1000);
+}
+pollTargetApproach();

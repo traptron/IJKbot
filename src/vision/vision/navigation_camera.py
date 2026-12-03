@@ -48,11 +48,13 @@ class NavigationCamera(Node):
         super().__init__('navigation_camera')
         cv2.setNumThreads(2)
         path = Path(self.declare_parameter('model_path', str(model_path())).value).expanduser()
+        input_size = self.declare_parameter('input_size', 640).value
         self.detector = None
         if path.is_file():
             backend = 'opencv' if path.suffix.lower() == '.onnx' else 'auto'
             try:
-                self.detector = YoloDetector(path, backend=backend, conf_threshold=.40)
+                self.detector = YoloDetector(path, backend=backend, conf_threshold=.40,
+                                             input_size=int(input_size))
                 self.get_logger().info(f'Модель YOLO для превью: {path}')
             except ValueError as error:
                 self.get_logger().warning(f'YOLO недоступен, QR остаётся активным: {error}')

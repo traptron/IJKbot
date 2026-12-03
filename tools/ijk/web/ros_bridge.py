@@ -47,6 +47,8 @@ class Bridge:
     def __init__(self, config, mock, robot_ip=None):
         self.node, self.error, self.executor = None, None, None
         self.mock = mock
+        self.target = None
+        self.approach_grid = None
         self.camera_lock = threading.Lock()
         self.latest_camera_jpeg = None
         self.latest_yolo_status = None
@@ -75,16 +77,16 @@ class Bridge:
             from rclpy.qos import qos_profile_sensor_data
             from std_msgs.msg import String
             from geometry_msgs.msg import Twist, PoseWithCovarianceStamped
-            from nav_msgs.msg import Odometry
+            from nav_msgs.msg import OccupancyGrid, Odometry
             from sensor_msgs.msg import LaserScan, CompressedImage
             from diagnostic_msgs.msg import DiagnosticArray
             from action_msgs.msg import GoalStatusArray
             from action_msgs.srv import CancelGoal
             from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
             try:
-                from nav2_msgs.action import NavigateToPose
+                from nav2_msgs.action import ComputePathToPose, NavigateToPose
             except ModuleNotFoundError:
-                NavigateToPose = None
+                ComputePathToPose = NavigateToPose = None
             from lifecycle_msgs.srv import GetState
             from tf2_ros import Buffer, TransformListener
             self.rclpy, self.String, self.Twist, self.Action = rclpy, String, Twist, NavigateToPose
@@ -101,6 +103,11 @@ class Bridge:
             self.tf = Buffer(node=self.node)
             self.listener = TransformListener(self.tf, self.node, spin_thread=False)
             self.action = ActionClient(self.node, NavigateToPose, '/navigate_to_pose') if NavigateToPose else None
+            self.path_action = ActionClient(self.node, ComputePathToPose, '/compute_path_to_pose') if ComputePathToPose else None
+            self.PathAction = ComputePathToPose
+            self.node.create_subscription(String, '/vision/targets', self.target_observation, 10)
+            self.node.create_subscription(OccupancyGrid, '/global_costmap/costmap',
+                                          self.approach_costmap, qos_profile_sensor_data)
             self.CancelGoal=CancelGoal
             self.cancel_all=self.node.create_client(CancelGoal,'/navigate_to_pose/_action/cancel_goal')
             self.node.create_subscription(Odometry, '/odom', self.odom, qos_profile_sensor_data)
@@ -135,6 +142,50 @@ class Bridge:
                 self.telemetry.put('brushes', {'mode': 'running' if speed else 'off', 'speed': speed, 'target': speed, 'ramping': False})
         elif self.node and not self.error:
             self.brush_pub.publish(self.String(data=command))
+
+    def target_observation(self, msg):
+        try:
+            data = json.loads(msg.data)
+            position = data['position']
+            age = self.node.get_clock().now().nanoseconds/1e9 - data['stamp']
+            if (data['frame_id'] == 'map' and data['label'] == 'victim'
+                    and len(position) == 3 and all(math.isfinite(v) for v in position)
+                    and .6 <= data['confidence'] <= 1 and 0 <= age <= 1):
+                self.target = (time.monotonic()-age, data)
+        except (ValueError, KeyError, TypeError):
+            pass
+
+    def approach_costmap(self, msg):
+        age = self.header_age(msg.header, 2.)
+        if age is not None and msg.header.frame_id == 'map':
+            self.approach_grid = (time.monotonic()-age, msg)
+
+    async def plan_target(self, point, target):
+        from brain.target_approach import free_footprint, path_clear_of_target
+        from geometry_msgs.msg import PoseStamped
+
+        grid = self.approach_grid
+        if not grid or time.monotonic()-grid[0] > 2:
+            raise ValueError('Нет свежей глобальной карты препятствий')
+        if not free_footprint(grid[1], point['x'], point['y']):
+            return False
+        if self.path_action is None or not self.path_action.server_is_ready():
+            raise ValueError('Планировщик Nav2 недоступен')
+        goal = self.PathAction.Goal()
+        goal.goal = PoseStamped()
+        goal.goal.header.frame_id = 'map'
+        goal.goal.header.stamp = self.node.get_clock().now().to_msg()
+        goal.goal.pose.position.x, goal.goal.pose.position.y = point['x'], point['y']
+        goal.goal.pose.orientation.z, goal.goal.pose.orientation.w = math.sin(point['yaw']/2), math.cos(point['yaw']/2)
+        handle = await ros_future(self.path_action.send_goal_async(goal))
+        if not handle.accepted:
+            return False
+        try:
+            result = await asyncio.wait_for(ros_future(handle.get_result_async()), 3.)
+        except asyncio.TimeoutError:
+            await ros_future(handle.cancel_goal_async())
+            raise ValueError('Планировщик не ответил за 3 секунды')
+        return result.status == 4 and path_clear_of_target(result.result.path.poses, target)
 
     def publish(self,v=0.,w=0.,emergency=False):
         if self.node and not self.error:
@@ -344,6 +395,9 @@ class Bridge:
         if self.executor:
             self.executor.shutdown(timeout_sec=3)
             if hasattr(self,'thread'): self.thread.join(timeout=3)
+        if getattr(self, 'path_action', None) is not None:
+            self.path_action.destroy()
+            del self.path_action
         # Node.destroy_node does not destroy ActionClient waitables. Leaving one
         # alive retains a DDS participant and its old network interface when the
         # bridge is recreated after discovery on a different network.

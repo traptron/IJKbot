@@ -343,6 +343,8 @@ class ControlServices:
 
     async def execute_navigation(self,request):
         self.require_owner(request)
+        if self.target_approach.busy():
+            raise web.HTTPConflict(text='Сначала отмените тест подъезда YOLO')
         data=await self.json_body(request)
         if data.get('confirmed') is not True:raise web.HTTPBadRequest(text='Сначала подтвердите план')
         item=self.plans.get(data.get('plan_id'))
@@ -370,6 +372,10 @@ class ControlServices:
     async def navigation_operation(self,request):
         self.require_owner(request)
         operation=request.match_info['operation']
+        if self.target_approach.busy():
+            if operation == 'resume':
+                raise web.HTTPConflict(text='Сначала отмените тест подъезда YOLO')
+            await self.target_approach.close()
         if operation=='resume':
             if self.navigation.busy() or self.navigation.cancel_uncertain:raise web.HTTPConflict(text='Дождитесь отмены старой цели')
             if self.control_broken or not self.lease_ready():
