@@ -8,7 +8,7 @@ import time
 
 
 class Telemetry:
-    limits = {'odom':1., 'scan':1., 'pose':1., 'diagnostics':3., 'system':3., 'guard':1., 'nav':2.5, 'amcl':None}
+    limits = {'brushes':1., 'odom':1., 'scan':1., 'pose':1., 'diagnostics':3., 'system':3., 'guard':1., 'nav':2.5, 'amcl':None}
 
     def __init__(self, clock=time.monotonic):
         self.clock = clock

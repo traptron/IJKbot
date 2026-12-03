@@ -71,6 +71,10 @@
   async function pollUps(){await refreshUps();setTimeout(pollUps,5000);}
   pollUps();
   function renderSignals(){
+    const brush=telemetry.topics.brushes;
+    const brushModes={off:'Выключены',idle:'Ожидание',active:'Активный режим'};
+    $('#brush-state').textContent=(!brush?.stale || state.mock) && brushModes[brush?.data?.mode] ||
+      (state.mock?'Выключены':'Нет связи с ESP32');
     const topics=telemetry.topics,drive=topics.diagnostics.data?.sts3215_drive,nav=topics.nav.data||{},container=$('#health-signals');
     container.replaceChildren();
     const signals=[['E-STOP',telemetry.estopped?'активен':'снят',telemetry.estopped],

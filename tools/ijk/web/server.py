@@ -728,9 +728,23 @@ class ControlCenterServer(ControlServices):
                     elif data.get('type') == 'release':
                         await self.release_control(ws)
                         await ws.send_json({'type':'released'})
+                    elif data.get('type') == 'brush':
+                        mode = data.get('mode')
+                        if mode == 'off':
+                            self.bridge.brush('off')
+                        elif (mode in ('idle', 'active') and self.teleop_client is ws
+                              and self.active_profile == 'teleop' and not self.estopped
+                              and not self.control_broken and self.lease_ready()
+                              and time.monotonic() - self.control_seen < .35):
+                            self.bridge.brush(mode)
+                        else:
+                            await ws.send_json({'type':'error','message':'Для щёток нужно управление Teleop'})
                     elif data.get('type') == 'heartbeat':
                         if self.teleop_client is ws:
                             self.control_seen = time.monotonic()
+                            if (self.active_profile == 'teleop' and not self.estopped
+                                    and not self.control_broken and self.lease_ready()):
+                                self.bridge.brush('keep')
                         else:
                             await ws.send_json({'type':'released'})
                     elif data.get('type') == 'twist' and not self.estopped:

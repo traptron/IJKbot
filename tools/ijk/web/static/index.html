@@ -20,6 +20,11 @@
 <label for="linear-limit">Линейный предел, м/с</label><div class="limit"><input id="linear-limit" type="range" min="0" max="0.25" step="0.01" value="0.15"><input id="linear-number" aria-label="Линейный предел числом" type="number" min="0" max="0.25" step="0.01" value="0.15"></div>
 <label for="angular-limit">Угловой предел, рад/с</label><div class="limit"><input id="angular-limit" type="range" min="0" max="0.8" step="0.01" value="0.48"><input id="angular-number" aria-label="Угловой предел числом" type="number" min="0" max="0.8" step="0.01" value="0.48"></div>
 <p class="muted">Пределы действуют только на веб-джойстик, включая поворот на месте.</p>
+<section id="brush-panel" hidden><h3>Щётки</h3>
+<p id="brush-state" aria-live="polite">Нет связи с ESP32</p>
+<button data-brush="idle">Вкл. · Ожидание</button>
+<button data-brush="active">Активный режим</button>
+<button data-brush="off">Выкл.</button></section>
 <div id="mapping-save" hidden><hr><h3>Сохранить текущую карту</h3><label for="quick-map-name">Имя карты</label><input id="quick-map-name" class="text-input" maxlength="80"><button id="quick-save" class="wide">Сохранить карту</button></div>
 <p id="quick-job" class="muted" aria-live="polite"></p>
 <section class="radar-section"><div class="cardhead"><div><p class="eyebrow">Окружение</p><h3>Лидарный радар</h3></div><svg class="icon" aria-hidden="true"><use href="/static/icons.svg#radar"/></svg></div><label for="radar-range">Радиус, м</label><input id="radar-range" type="range" min="1" max="10" step="1" value="4"><canvas id="radar" aria-label="Лидарный радар"></canvas><p id="radar-info" class="muted">Нет свежего скана</p></section>

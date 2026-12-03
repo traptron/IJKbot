@@ -93,6 +93,10 @@ $$('[data-drive]').forEach(button=>{
   for(const event of ['pointerup','pointercancel','lostpointercapture'])button.addEventListener(event,e=>{if(e.pointerId===pointer)release();});
 });
 $('#direction-stop').onclick=release;
+$$('[data-brush]').forEach(button=>button.onclick=()=>{
+  if(teleop?.readyState===WebSocket.OPEN)
+    teleop.send(JSON.stringify({type:'brush',mode:button.dataset.brush}));
+});
 window.addEventListener('blur',release);
 document.addEventListener('visibilitychange',()=>{if(document.hidden)release();});
 setInterval(()=>{if(pointer!==null)send();},50);
@@ -168,6 +172,9 @@ function updateControls() {
   $('#start-profile').textContent=requestBusy?'Выполняется…':`Запустить ${names[settings.profile]}`;
   $('#stop-profile').disabled=busy||!active;$('#bench-stop').disabled=busy||!active;
   $$('[data-start]').forEach(b=>b.disabled=busy||active||!!state.estopped);
+  $('#brush-panel').hidden=state.active_profile!=='teleop';
+  $$('[data-brush]').forEach(button=>button.disabled=button.dataset.brush!=='off' &&
+    (!controlId || !controlLeaseReady || state.estopped));
   $('#mapping-save').hidden=state.active_profile!=='mapping';
   for(const selector of ['#quick-save','#save-map','#save-stop'])$(selector).disabled=busy||!!state.estopped;
   $('#discard-stop').disabled=busy;

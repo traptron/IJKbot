@@ -81,7 +81,7 @@ def run_teleop(
             print(f"[teleop] Запуск драйвера на борту ({runner.robot_ip})...")
             remote_launch = (
                 f"ros2 launch bringup robot.launch.py "
-                f"enable_lidar:=false enable_camera:={str(enable_camera).lower()} mock_hardware:=false "
+                f"enable_brushes:={str(web_mode).lower()} enable_lidar:=false enable_camera:={str(enable_camera).lower()} mock_hardware:=false "
                 f"{color_profile_arg} "
                 f"motors_serial_port:={port} "
                 f"max_linear_velocity:={target_speed} "

@@ -86,6 +86,9 @@ class Bridge:
             self.context = Context()
             rclpy.init(args=[], context=self.context)
             self.node = rclpy.create_node('ijk_web_bridge', context=self.context)
+            from rclpy.duration import Duration
+            brush_qos = QoSProfile(depth=10, lifespan=Duration(seconds=.25))
+            self.brush_pub = self.node.create_publisher(String, '/brushes/command', brush_qos)
             self.joy = self.node.create_publisher(Twist, '/cmd_vel_joy', 10)
             self.emergency = self.node.create_publisher(Twist, '/cmd_vel_emergency', 10)
             self.lease_pub = self.node.create_publisher(String, '/ijk/web/lease', 10)
@@ -102,7 +105,7 @@ class Bridge:
             self.node.create_subscription(String, '/navigation/camera/yolo_status', self.yolo_status, 10)
             self.node.create_subscription(DiagnosticArray, '/diagnostics', self.diagnostics, 10)
             self.node.create_subscription(PoseWithCovarianceStamped, '/amcl_pose', lambda m:self.telemetry.put('amcl',{'received':True}), qos_profile_sensor_data)
-            for topic,key in [('/ijk/system','system'),('/ijk/web/guard','guard')]:
+            for topic,key in [('/brushes/state','brushes'),('/ijk/system','system'),('/ijk/web/guard','guard')]:
                 self.node.create_subscription(String,topic,lambda m,k=key:self.json_message(k,m),10)
             self.node.create_subscription(String, '/ijk/web/echo', self.echo, 10)
             self.node.create_subscription(GoalStatusArray, '/navigate_to_pose/_action/status', self.action_status, QoSProfile(depth=10,durability=DurabilityPolicy.TRANSIENT_LOCAL,reliability=ReliabilityPolicy.RELIABLE))
@@ -117,6 +120,13 @@ class Bridge:
         except Exception as exc:
             self.error = str(exc)
             self.close()
+
+    def brush(self, command):
+        if self.mock:
+            if command != 'keep':
+                self.telemetry.put('brushes', {'mode': command})
+        elif self.node and not self.error:
+            self.brush_pub.publish(self.String(data=command))
 
     def publish(self,v=0.,w=0.,emergency=False):
         if self.node and not self.error:
@@ -154,6 +164,8 @@ class Bridge:
         return item[1] if item and time.monotonic() - item[0] < 2 else None
 
     def lease(self,kind,token,seq):
+        if kind in ('stop', 'disarm'):
+            self.brush('off')
         if self.mock:
             previous = self.mock_guard or {'state':'disarmed','token':None}
             if kind=='stop': self.mock_guard={**previous,'state':'latched','reason':'E-STOP'}
