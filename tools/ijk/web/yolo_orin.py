@@ -15,6 +15,7 @@ class OrinYoloPreview:
         self.port = config.network.ssh_port
         self.domain_id = config.network.domain_id
         self.remote_ws = config.network.remote_ws
+        self.preview_ws = f'{self.remote_ws}-yolo-preview'
         self.model_path = str(PurePosixPath(self.remote_ws) / 'models/victim_trial/best.onnx')
 
     def _ssh(self, command: str) -> subprocess.CompletedProcess:
@@ -38,7 +39,7 @@ class OrinYoloPreview:
         if (not path.is_absolute() or path.suffix.lower() not in ('.onnx', '.pt', '.engine')
                 or '\x00' in model_path or model_path.strip() != model_path):
             raise ValueError('Укажите абсолютный путь к .onnx, .pt или .engine на Orin')
-        setup = shlex.quote(str(PurePosixPath(self.remote_ws) / 'install/setup.bash'))
+        setup = shlex.quote(str(PurePosixPath(self.preview_ws) / 'install/setup.bash'))
         runtime = (f'source /opt/ros/jazzy/setup.bash && source {setup} && '
                    f'export ROS_DOMAIN_ID={self.domain_id} && '
                    f'exec ros2 run vision navigation_camera --ros-args -p model_path:={shlex.quote(str(path))}')
