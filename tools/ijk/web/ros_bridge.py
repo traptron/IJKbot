@@ -49,6 +49,7 @@ class Bridge:
         self.mock = mock
         self.camera_lock = threading.Lock()
         self.latest_camera_jpeg = None
+        self.latest_yolo_status = None
         self.telemetry = Telemetry()
         self.client_id = uuid.uuid4().hex
         self.own_goals = set()
@@ -96,8 +97,9 @@ class Bridge:
             self.cancel_all=self.node.create_client(CancelGoal,'/navigate_to_pose/_action/cancel_goal')
             self.node.create_subscription(Odometry, '/odom', self.odom, qos_profile_sensor_data)
             self.node.create_subscription(LaserScan, '/scan', self.scan, qos_profile_sensor_data)
-            self.node.create_subscription(CompressedImage, '/camera/color/image_raw/compressed',
+            self.node.create_subscription(CompressedImage, '/navigation/camera/image/compressed',
                                           self.camera_image, qos_profile_sensor_data)
+            self.node.create_subscription(String, '/navigation/camera/yolo_status', self.yolo_status, 10)
             self.node.create_subscription(DiagnosticArray, '/diagnostics', self.diagnostics, 10)
             self.node.create_subscription(PoseWithCovarianceStamped, '/amcl_pose', lambda m:self.telemetry.put('amcl',{'received':True}), qos_profile_sensor_data)
             for topic,key in [('/ijk/system','system'),('/ijk/web/guard','guard')]:
@@ -135,6 +137,21 @@ class Bridge:
         with self.camera_lock:
             frame = self.latest_camera_jpeg
         return frame if frame and time.monotonic() - frame[0] < 2 else None
+
+    def yolo_status(self, msg):
+        try:
+            data = json.loads(msg.data)
+        except (ValueError, TypeError):
+            return
+        if not isinstance(data, dict):
+            return
+        with self.camera_lock:
+            self.latest_yolo_status = (time.monotonic(), data)
+
+    def yolo_snapshot(self):
+        with self.camera_lock:
+            item = self.latest_yolo_status
+        return item[1] if item and time.monotonic() - item[0] < 2 else None
 
     def lease(self,kind,token,seq):
         if self.mock:

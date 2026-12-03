@@ -1,7 +1,9 @@
 """Draw live YOLO and QR results on the same compressed navigation frame."""
 
+import json
 import os
 from pathlib import Path
+from time import perf_counter
 
 import cv2
 import numpy as np
@@ -10,6 +12,7 @@ from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import CompressedImage
+from std_msgs.msg import String
 
 from .core.victim_yolo import YoloDetection, YoloDetector, encode_observation_jpeg
 from .qr_decoder import QrDetection, annotate_qr_image, decode_image
@@ -56,6 +59,8 @@ class NavigationCamera(Node):
         else:
             self.get_logger().warning(f'Модель YOLO отсутствует: {path}. Доступно превью с QR.')
         self.latest: CompressedImage | None = None
+        self.model_path = str(path)
+        self.status = self.create_publisher(String, '/navigation/camera/yolo_status', 10)
         self.output = self.create_publisher(
             CompressedImage, '/navigation/camera/image/compressed', qos_profile_sensor_data)
         self.create_subscription(CompressedImage, '/camera/preview/image_raw/compressed',
@@ -74,16 +79,37 @@ class NavigationCamera(Node):
             if image is None:
                 return
             detections = []
+            started = perf_counter()
+            error_text = None
             if self.detector is not None:
                 try:
                     detections = self.detector.detect(image)
                 except (cv2.error, ImportError, OSError, RuntimeError, ValueError) as error:
                     self.get_logger().warning(f'YOLO недоступен, QR остаётся активным: {error}')
                     self.detector = None
+                    error_text = str(error)
+            inference_ms = round((perf_counter() - started) * 1000)
             qr = decode_image(image, render_jpeg=False, upscale=False)
             decorated = annotate_frame(image, detections, qr)
             jpeg = encode_observation_jpeg(decorated, max_height=480, quality=75)
             self.output.publish(CompressedImage(header=message.header, format='bgr8; jpeg compressed bgr8', data=jpeg))
+            height, width = image.shape[:2]
+            self.status.publish(String(data=json.dumps({
+                'ready': self.detector is not None,
+                'model_path': self.model_path,
+                'names': ['victim'],
+                'error': error_text,
+                'inference_ms': inference_ms,
+                'detections': [{
+                    'class_id': detection.class_id,
+                    'label': detection.label,
+                    'confidence': round(detection.confidence, 4),
+                    'box': [max(0., min(1., coordinate)) for coordinate in (
+                        detection.bbox_xyxy[0] / width, detection.bbox_xyxy[1] / height,
+                        detection.bbox_xyxy[2] / width, detection.bbox_xyxy[3] / height,
+                    )],
+                } for detection in detections],
+            })))
         except (cv2.error, RuntimeError, ValueError) as error:
             self.get_logger().warning(str(error), throttle_duration_sec=5.)
 

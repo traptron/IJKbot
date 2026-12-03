@@ -1079,7 +1079,7 @@ header .danger{margin-left:0}
 .yolo-preview .cardhead h3{margin:2px 0 0}
 .yolo-preview .badge{white-space:nowrap}
 .yolo-preview .badge[data-state=live]{color:var(--accent);border-color:#5b823c}
-.yolo-config{display:grid;grid-template-columns:1fr 1fr auto;align-items:end;gap:12px;margin:18px 0 8px}
+.yolo-config{display:grid;grid-template-columns:1fr auto;align-items:end;gap:12px;margin:18px 0 8px}
 .yolo-config label,.yolo-controls label{margin:0 0 6px}
 .yolo-config .text-input{width:100%;min-width:0}
 .yolo-controls{display:grid;grid-template-columns:minmax(170px,1.3fr) minmax(150px,1fr) minmax(100px,.65fr) auto;align-items:end;gap:12px;margin:20px 0 14px}

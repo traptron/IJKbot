@@ -29,14 +29,12 @@ from tools.ijk.web.services import ControlServices, BROWSER_HEARTBEAT_TIMEOUT_S
 from tools.ijk.web.navigation import Navigation
 from tools.ijk.web.camera_capture import CameraCapture
 from tools.ijk.web.bridges import BridgeRecording
-from tools.ijk.web.yolo_preview import YoloPreview
+from tools.ijk.web.yolo_orin import OrinYoloPreview
 
 ROOT = Path(__file__).resolve().parents[3]
 STATIC = Path(__file__).parent / 'static'
 PROFILES = {'competition', 'showcase', 'teleop', 'mapping', 'navigate'}
 BENCH = {'lidar', 'camera', 'qr', 'driver'}
-DEFAULT_YOLO_MODEL = ROOT / 'models/victim_trial/best.pt'
-DEFAULT_YOLO_DATASET = ROOT / 'models/victim_trial/data.yaml'
 
 
 class ControlCenterServer(ControlServices):
@@ -50,7 +48,7 @@ class ControlCenterServer(ControlServices):
         self.last_error = None
         self.maps = MapCatalog(ROOT / 'src/nav2/maps')
         self.camera_capture = CameraCapture(config, robot_ip)
-        self.yolo_preview = YoloPreview()
+        self.yolo_orin = OrinYoloPreview(config, robot_ip)
         self.yolo_clients = set()
         self.jobs = {}
         self.maintenance_job = None
@@ -91,6 +89,7 @@ class ControlCenterServer(ControlServices):
             web.post('/api/camera/recording/{action:start|stop|photo}', self.camera_recording_action),
             web.get('/api/yolo/preview', self.yolo_preview_status),
             web.post('/api/yolo/preview', self.yolo_preview_configure),
+            web.post('/api/yolo/preview/stop', self.yolo_preview_stop),
             web.get('/ws/yolo/preview', self.yolo_preview_stream),
         ])
         self.app.add_routes(self.extra_routes)
@@ -109,14 +108,6 @@ class ControlCenterServer(ControlServices):
         return response
 
     async def on_startup(self, app):
-        if DEFAULT_YOLO_MODEL.is_file() and DEFAULT_YOLO_DATASET.is_file():
-            try:
-                await asyncio.to_thread(self.yolo_preview.configure,
-                                        str(DEFAULT_YOLO_MODEL), str(DEFAULT_YOLO_DATASET))
-                await self.log('YOLO предпросмотр: локальная модель victim готова')
-            except Exception as exc:
-                self.yolo_preview.error = str(exc)
-                await self.log(f'YOLO предпросмотр: не удалось загрузить локальную модель: {exc}')
         self.watchdog_task = asyncio.create_task(self.watchdog())
         self.control_task = asyncio.create_task(self.control_tick())
 
@@ -232,69 +223,62 @@ class ControlCenterServer(ControlServices):
         return web.json_response(result)
 
     async def yolo_preview_status(self, request):
-        return web.json_response({**self.yolo_preview.status(),
-                                  'robot_camera': self.bridge.camera_frame() is not None})
+        frame = self.bridge.camera_frame()
+        status = self.bridge.yolo_snapshot() or {}
+        ready = bool(frame and status.get('ready'))
+        return web.json_response({'ready': ready, 'model_path': status.get('model_path', self.yolo_orin.model_path),
+                                  'names': status.get('names', ['victim']), 'error': status.get('error'),
+                                  'robot_camera': frame is not None, 'inference_host': 'orin'})
 
     async def yolo_preview_configure(self, request):
         data = await self.json_body(request)
         model_path = data.get('model_path')
-        dataset_path = data.get('dataset_path') or None
-        if not isinstance(model_path, str) or not model_path.strip() or (
-            dataset_path is not None and not isinstance(dataset_path, str)
-        ):
-            raise web.HTTPBadRequest(text='Укажите путь к модели и, при необходимости, к data.yaml')
+        if not isinstance(model_path, str):
+            raise web.HTTPBadRequest(text='Укажите путь к модели на Orin')
         try:
-            status = await asyncio.to_thread(self.yolo_preview.configure, model_path, dataset_path)
-        except (ValueError, RuntimeError, OSError) as exc:
-            raise web.HTTPBadRequest(text=str(exc)) from exc
-        await self.log(f'YOLO предпросмотр: загружена модель {status["model_path"]}')
-        return web.json_response(status)
-
-    async def yolo_preview_stream(self, request):
-        try:
-            source = request.query.get('source', 'browser')
-            confidence = float(request.query.get('confidence', '0.35'))
-            image_size = int(request.query.get('image_size', '640'))
-            if source not in ('browser', 'robot') or not .01 <= confidence <= 1 or image_size not in (320, 640, 960, 1280):
-                raise ValueError('Недопустимые параметры предпросмотра')
+            result = await asyncio.to_thread(self.yolo_orin.start, model_path)
         except ValueError as exc:
             raise web.HTTPBadRequest(text=str(exc)) from exc
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+            raise web.HTTPServiceUnavailable(text=str(exc)) from exc
+        await self.log(f'YOLO предпросмотр: запущен на Orin с моделью {result["model_path"]}')
+        return web.json_response(result)
+
+    async def yolo_preview_stream(self, request):
+        if request.query:
+            raise web.HTTPBadRequest(text='Параметры инференса задаются на Orin')
         ws = web.WebSocketResponse(heartbeat=20, max_msg_size=2_100_000)
         await ws.prepare(request)
         self.yolo_clients.add(ws)
         try:
-            if source == 'robot':
-                previous_stamp = None
-                while not ws.closed:
-                    frame = self.bridge.camera_frame()
-                    if frame and frame[0] != previous_stamp:
-                        previous_stamp, jpeg = frame
-                        try:
-                            result = await asyncio.to_thread(self.yolo_preview.predict, jpeg, confidence, image_size)
-                            await ws.send_json({'type': 'result', 'jpeg': base64.b64encode(jpeg).decode('ascii'), **result})
-                        except Exception as exc:
-                            await ws.send_json({'type': 'error', 'message': str(exc)})
-                            break
-                    try:
-                        incoming = await ws.receive(timeout=.15)
-                        if incoming.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR):
-                            break
-                    except asyncio.TimeoutError:
-                        pass
-            else:
-                async for msg in ws:
-                    if msg.type == WSMsgType.BINARY:
-                        try:
-                            result = await asyncio.to_thread(self.yolo_preview.predict, msg.data, confidence, image_size)
-                            await ws.send_json({'type': 'result', **result})
-                        except Exception as exc:
-                            await ws.send_json({'type': 'error', 'message': str(exc)})
-                    elif msg.type == WSMsgType.ERROR:
+            previous_stamp = None
+            while not ws.closed:
+                frame = self.bridge.camera_frame()
+                if frame and frame[0] != previous_stamp:
+                    previous_stamp, jpeg = frame
+                    status = self.bridge.yolo_snapshot() or {}
+                    await ws.send_json({'type': 'result', 'jpeg': base64.b64encode(jpeg).decode('ascii'),
+                                        'detections': status.get('detections'),
+                                        'inference_ms': status.get('inference_ms', 0),
+                                        'ready': status.get('ready', False), 'error': status.get('error')})
+                try:
+                    incoming = await ws.receive(timeout=.15)
+                    if incoming.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR):
                         break
+                except asyncio.TimeoutError:
+                    pass
         finally:
             self.yolo_clients.discard(ws)
             await ws.close()
         return ws
+
+    async def yolo_preview_stop(self, request):
+        try:
+            result = await asyncio.to_thread(self.yolo_orin.stop)
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+            raise web.HTTPServiceUnavailable(text=str(exc)) from exc
+        await self.log('YOLO предпросмотр остановлен на Orin')
+        return web.json_response(result)
 
     def command(self, parts):
         cmd = [sys.executable, '-u', str(ROOT / 'tools/ijk/cli.py')]
@@ -556,6 +540,7 @@ class ControlCenterServer(ControlServices):
         try:
             self.maintenance_line(job,'Поиск робота: проверка SSH и адресов локальной сети')
             self.robot_ip = await asyncio.to_thread(discover_robot, self.config, verbose=False, progress=progress)
+            self.yolo_orin.robot_ip = self.robot_ip
             if self.robot_ip and not self.mock:
                 self.bridge.publish()
                 self.moving = False

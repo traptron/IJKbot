@@ -21,7 +21,6 @@ from typing import List, Optional
 import argparse
 import importlib.util
 import os
-import subprocess
 import sys
 
 # Ensure repository root is on sys.path
@@ -92,23 +91,7 @@ def show_interactive_menu() -> str:
 
 
 def ensure_ui_environment(arguments: List[str], mock: bool) -> bool:
-    """Use the optional YOLO environment only if it can also run this UI mode."""
-    yolo_python = REPO_ROOT / '.venv-yolo/bin/python'
-    local_weights = REPO_ROOT / 'models/victim_trial/best.pt'
-    if (local_weights.is_file() and yolo_python.is_file()
-            and importlib.util.find_spec('ultralytics') is None
-            and os.environ.get('IJK_UI_YOLO_REEXEC') != '1'):
-        modules = ['aiohttp', 'PIL', 'pydantic', 'ultralytics']
-        if not mock:
-            modules.extend(['rclpy', 'geometry_msgs'])
-        check = subprocess.run(
-            [str(yolo_python), '-c', 'import ' + ', '.join(modules)],
-            capture_output=True, check=False,
-        )
-        if check.returncode == 0:
-            environment = os.environ.copy()
-            environment['IJK_UI_YOLO_REEXEC'] = '1'
-            os.execve(str(yolo_python), [str(yolo_python), str(Path(__file__).resolve()), *arguments], environment)
+    """Re-run the web UI inside the ROS Pixi environment when needed."""
     required = ["aiohttp", "PIL", "pydantic"] if mock else ["aiohttp", "PIL", "pydantic", "rclpy", "geometry_msgs"]
     missing = [name for name in required if importlib.util.find_spec(name) is None]
     if not missing:
