@@ -487,6 +487,7 @@ def test_navigate_realsense_uses_calibrated_depth_pipeline(monkeypatch, profile_
     cfg.profiles['mapping'].sensor_mounts_file = '~/.ros/ijk/mounts.yaml'
     runner = Runner(cfg, robot_ip='192.0.2.2')
     commands = []
+    monkeypatch.setattr(runner, 'run_remote_ssh', lambda *args, **kwargs: subprocess.CompletedProcess(args, 0))
     monkeypatch.setattr(navigate, 'sync_map_to_pi', lambda *args: None)
     monkeypatch.setattr(runner, 'start_remote_launch', commands.append)
     monkeypatch.setattr(runner, 'wait_with_ctrl_c', lambda: None)
@@ -512,6 +513,7 @@ def test_navigate_requires_an_explicit_ramp_profile_request(monkeypatch, tmp_pat
     ramp.touch()
     runner = Runner(cfg, robot_ip='192.0.2.2')
     commands, sync = [], []
+    monkeypatch.setattr(runner, 'run_remote_ssh', lambda *args, **kwargs: subprocess.CompletedProcess(args, 0))
     monkeypatch.setattr(navigate, 'sync_map_to_pi', lambda *args: sync.append(args))
     monkeypatch.setattr(runner, 'start_remote_launch', commands.append)
     monkeypatch.setattr(runner, 'wait_with_ctrl_c', lambda: None)

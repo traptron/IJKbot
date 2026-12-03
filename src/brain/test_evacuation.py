@@ -84,9 +84,13 @@ def observation(sm, label='victim', position=(2.1, .5, .1), stamp=100.):
                 frame_id='map', position=position, confidence=.95, image_jpeg_b64=JPEG)
 
 
-def found(sm):
+def found(sm, position=(2.1, .5, .1)):
     sm.state = MissionState.SEARCHING_VICTIM
-    sm.evacuation.observe(observation(sm), 100.)
+    interp = sm.command_interpretation
+    obj_label = getattr(interp, 'local_object_id', None) or getattr(interp, 'target_landmark_id', None) or 'blue_building'
+    sm.evacuation.observe(observation(sm, label=obj_label, position=position), 100.)
+    sm.state = MissionState.SEARCHING_VICTIM
+    sm.evacuation.observe(observation(sm, label='victim', position=position), 100.)
 
 
 def at_victim(sm):
@@ -116,12 +120,19 @@ def test_qr_before_figure_does_not_complete_search(sm):
     assert sm.victim_found and sm.state == MissionState.SEARCHING_VICTIM
 
 
-def test_first_observation_confirms_victim_without_landmark_or_local_object(sm):
+def test_victim_before_object_does_not_confirm_and_pending_victim_works(sm):
     sm.state = MissionState.SEARCHING_VICTIM
     sm.command_interpretation.local_object_id = 'tanker_truck'
-    sm.evacuation.observe(observation(sm), 100)
-    assert sm.victim_found
+    sm.evacuation.observe(observation(sm, label='victim', position=(2.1, .5, .1), stamp=100.), 100.)
+    assert not sm.victim_found
+    assert not sm.evacuation.landmark_confirmed
+    assert sm.evacuation.pending_victim is not None
+
+    # Observing the required movable object confirms both the object and the fresh nearby pending_victim.
+    sm.evacuation.observe(observation(sm, label='tanker_truck', position=(2.3, .5, .1), stamp=100.2), 100.2)
     assert sm.evacuation.landmark_confirmed
+    assert sm.victim_found
+    assert sm.evacuation.last_stage == 'VICTIM_FOUND'
     with pytest.raises(ValueError):
         sm.evacuation.observe(observation(sm, stamp=95), 100)
     with pytest.raises(ValueError):
@@ -145,6 +156,8 @@ def test_repeated_yolo_observations_keep_completed_cell_plans(sm):
 
 
 def test_confidence_threshold_06_accepts_and_059_rejects(sm):
+    sm.state = MissionState.SEARCHING_VICTIM
+    sm.evacuation.observe(observation(sm, label='blue_building'), 100)
     sm.state = MissionState.SEARCHING_VICTIM
     low = dict(observation(sm), confidence=0.59)
     with pytest.raises(ValueError):
@@ -265,7 +278,6 @@ def test_optional_qualifier_is_still_recorded_in_protocol(sm):
     sm.command_interpretation.local_object_id = 'tanker_truck'
     found(sm)
     assert sm.victim_found
-    sm.evacuation.observe(observation(sm, 'tanker_truck'), 100)
     assert 'tanker_truck' in sm.evacuation.observations
 
 
@@ -516,6 +528,13 @@ def test_victim_detected_while_navigating_to_yellow_building_midpoint(tmp_path, 
             model.step(0.1)
         assert model.state == MissionState.NAVIGATING_TO_LANDMARK
 
+        model.evacuation.observe(
+            observation(model, label='yellow_building', position=(1.2, 2.0, 0.1), stamp=clock[0]),
+            clock[0],
+        )
+        assert model.evacuation.landmark_confirmed
+        assert model.state == MissionState.NAVIGATING_TO_LANDMARK
+
         with (
             patch.object(model, '_cancel_nav_goal', wraps=model._cancel_nav_goal) as cancel_spy,
             patch.object(model, '_publish_zero_velocity', wraps=model._publish_zero_velocity) as stop_spy,
@@ -626,6 +645,8 @@ def test_dynamic_obstacle_on_target_and_return_home(tmp_path, monkeypatch):
 def test_dynamic_obstacle_during_victim_approach_selects_alternative_cell(tmp_path, monkeypatch):
     model = _started_sm(tmp_path, monkeypatch, 'blue_building')
     model.state = MissionState.SEARCHING_VICTIM
+    model.evacuation.observe(observation(model, label='blue_building', position=(2.4, 1.2, 0.1), stamp=100.0), 100.0)
+    model.state = MissionState.SEARCHING_VICTIM
     model.evacuation.observe(observation(model, position=(2.1, 0.5, 0.1), stamp=100.0), 100.0)
     assert model.victim_found
     assert model.evacuation.selected_cell is None
@@ -653,3 +674,111 @@ def test_dynamic_obstacle_during_victim_approach_selects_alternative_cell(tmp_pa
     assert alternative_cell == (3, 0)
     assert model.current_waypoint.cell == alternative_cell
     assert initial_cell not in model.route_cells
+
+
+def test_relocated_movable_object_rebuilds_search_and_finds_victim(tmp_path, monkeypatch):
+    clock = [100.0]
+    with patch('time.monotonic', side_effect=lambda: clock[0]):
+        model = _started_sm(tmp_path, monkeypatch, 'river')
+        model.command_interpretation.local_object_id = 'tanker_truck'
+        # Victim seen near river without tanker_truck must NOT confirm object or victim.
+        model.state = MissionState.SEARCHING_VICTIM
+        model.evacuation.observe(observation(model, label='victim', position=(2.1, 2.1, 0.1), stamp=100.0), 100.0)
+        assert not model.evacuation.landmark_confirmed
+        assert not model.victim_found
+
+        # Finish initial river waypoints -> expands once to arena sweep vantage points.
+        model.current_waypoint_idx = len(model.waypoints_queue) - 1
+        assert model.evacuation.expand_search_to_arena()
+        assert model.evacuation.arena_sweep_expanded
+        assert not model.evacuation.expand_search_to_arena()
+
+        # Judges relocated tanker_truck to (0.4, 2.8) near yellow_building.
+        model.evacuation.observe(observation(model, label='tanker_truck', position=(0.5, 2.8, 0.1), stamp=101.0), 101.0)
+        assert model.evacuation.landmark_confirmed
+        assert model.evacuation.last_stage == 'OBJECT_FOUND'
+        assert model.evacuation.target_object.label == 'tanker_truck'
+        assert not model.victim_found
+        # Remaining waypoints rebuilt around relocated tanker_truck within 1.6 m.
+        rebuilt = model.waypoints_queue[model.current_waypoint_idx:]
+        assert rebuilt
+        assert all(math.hypot(wp.x - 0.5, wp.y - 2.8) <= 1.6 for wp in rebuilt)
+
+        # Victim far (> 1.6 m) from tanker_truck is rejected; victim within 1.6 m is accepted.
+        model.state = MissionState.SEARCHING_VICTIM
+        model.evacuation.observe(observation(model, label='victim', position=(3.5, 0.5, 0.1), stamp=102.0), 102.0)
+        assert not model.victim_found
+        model.evacuation.observe(observation(model, label='victim', position=(0.6, 2.2, 0.1), stamp=102.5), 102.5)
+        assert model.victim_found
+
+
+def test_official_start_cell_validation_and_forced_home(tmp_path, monkeypatch):
+    monkeypatch.setenv('IJKBOT_LOG_DIR', str(tmp_path))
+    model = MissionStateMachine(LLM('blue_building'), mock_mode=True)
+    model.parse_task_with_llm()
+    # Launch outside official start cell [0, 0].
+    model.robot_x, model.robot_y, model.robot_yaw = 1.2, 0.4, 0.5
+    model.start_mission()
+    assert not model.evacuation.started_in_official_cell
+    assert (model.evacuation.home.x, model.evacuation.home.y, model.evacuation.home.yaw) == pytest.approx((0.4, 0.4, 0.0))
+    assert any(entry.category == 'WARN' for entry in model.logs)
+
+    # Arriving outside official start cell does NOT set evacuated_home = True.
+    model.state = MissionState.RETURNING_HOME
+    model.current_waypoint = model.evacuation.home
+    model.robot_x, model.robot_y = 0.05, 0.4  # Within 0.12 m margin of wall -> outside interior
+    with patch.object(model, '_route_arrived', return_value=True):
+        model.step(0.1)
+    assert model.state == MissionState.MISSION_COMPLETE
+    assert not model.evacuated_home
+
+    # Returning inside official start cell [0, 0] sets evacuated_home = True.
+    model.state = MissionState.READY_TO_START
+    model.robot_x, model.robot_y = 0.4, 0.4
+    model.start_mission()
+    assert model.evacuation.started_in_official_cell
+    model.state = MissionState.RETURNING_HOME
+    model.current_waypoint = model.evacuation.home
+    with patch.object(model, '_route_arrived', return_value=True):
+        model.step(0.1)
+    assert model.evacuated_home
+
+
+def test_2026_final_score_breakdown_in_protocol(tmp_path, monkeypatch):
+    clock = [100.0]
+    with patch('time.monotonic', side_effect=lambda: clock[0]):
+        model = _started_sm(tmp_path, monkeypatch, 'blue_building')
+        model.state = MissionState.SEARCHING_VICTIM
+        model.evacuation.observe(observation(model, label='blue_building', position=(2.4, 1.2, 0.1), stamp=100.0), 100.0)
+        model.state = MissionState.SEARCHING_VICTIM
+        model.evacuation.observe(observation(model, label='victim', position=(2.1, 0.5, 0.1), stamp=100.0), 100.0)
+        model.evacuation.standing_done = True
+        model.qr_scanned = True
+        model.evacuated_home = True
+        model.robot_x, model.robot_y = 0.4, 0.4
+        model.evacuation.collisions = 1
+        clock[0] = 160.0  # 60s elapsed -> 240s remaining
+        model.evacuation.finish()
+
+        score = model.export_protocol_dict()['attempt']['score']
+        assert score['llm'] == 100
+        assert score['object_found'] == 120
+        assert score['hold_5s'] == 100
+        assert score['qr_read'] == 50
+        assert score['evacuation'] == 130
+        assert score['collision_penalty'] == -50
+        assert score['base_score'] == 450
+        assert score['remaining_time_sec'] == pytest.approx(240.0)
+        assert score['time_bonus'] == pytest.approx(240.0 * (450.0 / 500.0) * (1.0 / 6.0), abs=0.01)
+        assert score['total'] == pytest.approx(450.0 + score['time_bonus'], abs=0.01)
+
+        # LLM gate: if llm_parsed is False, all positive points are 0.
+        model.llm_parsed = False
+        gated = model.evacuation.protocol()['score']
+        assert gated['llm'] == 0
+        assert gated['object_found'] == 0
+        assert gated['hold_5s'] == 0
+        assert gated['qr_read'] == 0
+        assert gated['evacuation'] == 0
+        assert gated['base_score'] == -50
+        assert gated['time_bonus'] == 0.0

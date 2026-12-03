@@ -39,3 +39,12 @@ def test_navigation_preserves_three_pixel_obstacle_top():
     keep = filter_depth(depth, np.zeros_like(depth), 0.15, 0.4, preserve_foreground=True)
     assert keep[13, 12:28].all()
     assert not keep[11, 10:30].any()
+
+
+def test_navigation_rejects_isolated_near_pixel_but_preserves_thin_edge():
+    depth = np.full((12, 12), 1.0, dtype=np.float32)
+    depth[3, 3] = 0.93
+    depth[8, 3:8] = 0.93
+    keep = filter_depth(depth, np.zeros_like(depth), 0.15, 0.4, preserve_foreground=True)
+    assert not keep[3, 3]
+    assert keep[8, 3:8].all()

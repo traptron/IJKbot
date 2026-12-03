@@ -154,7 +154,7 @@ class TestMissionStateMachine(unittest.TestCase):
         self.assertIsNone(self.sm.latest_victim_image_bytes)
         self.assertIsNone(self.sm.latest_victim_image_b64)
 
-    def test_variant_a_confirms_victim_without_landmark_and_checks_confidence_06(self):
+    def test_variant_a_confirms_object_first_and_checks_confidence_06(self):
         import base64
         self.sm.parse_task_with_llm()
         self.sm.start_mission()
@@ -162,16 +162,28 @@ class TestMissionStateMachine(unittest.TestCase):
         self.sm.inspection_waypoints = [Waypoint(x=2.0, y=0.5, name='target')]
         jpeg_b64 = base64.b64encode(b'\xff\xd8victim\xff\xd9').decode('ascii')
 
-        def make_obs(conf: float) -> dict:
+        def make_obs(conf: float, label: str = 'victim') -> dict:
             return {
                 'attempt_id': self.sm.evacuation.attempt_id,
-                'label': 'victim',
+                'label': label,
                 'stamp': 100.0,
                 'frame_id': 'map',
                 'position': [2.1, 0.5, 0.1],
                 'image_jpeg_b64': jpeg_b64,
                 'confidence': conf,
             }
+
+        # Victim before object must NOT confirm object or victim.
+        self.sm.evacuation.observe(make_obs(0.95, label='victim'), now=100.0)
+        self.assertFalse(self.sm.evacuation.landmark_confirmed)
+        self.assertFalse(self.sm.victim_found)
+
+        # Confirm target object first (discard stale pending_victim if needed by using fresh timestamps).
+        self.sm.evacuation.pending_victim = None
+        target_label = self.sm.command_interpretation.target_landmark_id
+        self.sm.evacuation.observe(make_obs(0.9, label=target_label), now=100.1)
+        self.assertTrue(self.sm.evacuation.landmark_confirmed)
+        self.sm.state = MissionState.SEARCHING_VICTIM
 
         with self.assertRaises(ValueError):
             self.sm.evacuation.observe(make_obs(0.59), now=100.2)
@@ -1391,6 +1403,61 @@ class TestMissionStateMachine(unittest.TestCase):
         logs_before_repeat = len(self.sm.logs)
         MissionROSNode._person_detector_status_callback(wrapper, SimpleNamespace(data="ready"))
         self.assertEqual(len(self.sm.logs), logs_before_repeat)
+
+    def test_unknown_landmark_with_valid_local_object_builds_arena_sweep(self):
+        from unittest.mock import patch
+        from brain.llm_client import LLMClient, VALID_LOCAL_OBJECT_IDS
+        self.assertIn('yellow_building_debris', VALID_LOCAL_OBJECT_IDS)
+        client = LLMClient()
+        answer = json.dumps({
+            'target_landmark_id': 'unknown',
+            'local_object_id': 'tanker_truck',
+            'search_strategy': 'inspect_perimeter',
+            'reasoning': 'Бензовоз без привязки к ориентиру.',
+        }, ensure_ascii=False)
+        with patch.object(client, '_query_ollama', return_value=answer):
+            interp = client.interpret('Найди человека у бензовоза', use_fallback=False)
+        self.assertTrue(interp.is_valid())
+        self.assertEqual(interp.target_landmark_id, 'unknown')
+        self.assertEqual(interp.local_object_id, 'tanker_truck')
+        self.assertGreater(len(interp.nav2_goals), 4)
+
+        sm = MissionStateMachine(llm_client=client, mock_mode=True)
+        sm.current_task_text = 'Найди человека у бензовоза'
+        with patch.object(client, '_query_ollama', return_value=answer):
+            sm.parse_task_with_llm()
+        self.assertEqual(sm.state, MissionState.READY_TO_START)
+        self.assertGreater(len(sm.waypoints_queue), 4)
+
+        # unknown without local_object_id is rejected
+        bad_answer = json.dumps({
+            'target_landmark_id': 'unknown',
+            'local_object_id': None,
+            'search_strategy': 'inspect_perimeter',
+            'reasoning': 'Неизвестно.',
+        }, ensure_ascii=False)
+        with patch.object(client, '_query_ollama', return_value=bad_answer):
+            with self.assertRaises(RuntimeError):
+                client.interpret('Где-то там', use_fallback=False)
+
+    def test_non_mock_start_mission_rejects_outside_official_start_cell(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        self.sm.mock_mode = False
+        goal = Mock()
+        self.sm.ros_node = SimpleNamespace(has_fresh_odometry=lambda: True, send_nav_goal=goal)
+        self.sm.command_interpretation = CommandInterpretation(
+            target_landmark_id='blue_building',
+            search_strategy='inspect_perimeter',
+            reasoning='test',
+            source='llm',
+        )
+        self.sm.state = MissionState.READY_TO_START
+        self.sm.robot_x, self.sm.robot_y = 1.2, 0.4
+        self.sm.start_mission()
+        self.assertEqual(self.sm.state, MissionState.READY_TO_START)
+        goal.assert_not_called()
+        self.assertEqual(self.sm.logs[-1].category, 'ERROR')
 
 
 if __name__ == "__main__":

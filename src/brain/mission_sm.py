@@ -647,8 +647,15 @@ class MissionStateMachine:
                 self.streaming_tokens = interp.raw_text
             else:
                 self.streaming_tokens = interp.raw_text or self.streaming_tokens
+            from brain.llm_client import VALID_LOCAL_OBJECT_IDS
+            valid_unknown_sweep = (
+                interp.target_landmark_id == 'unknown'
+                and getattr(interp, 'local_object_id', None) in VALID_LOCAL_OBJECT_IDS
+            )
             if not self.mock_mode and (
-                    interp.source != 'llm' or interp.target_landmark_id not in self.llm_client.arena.get('objects', {})
+                    interp.source != 'llm'
+                    or (interp.target_landmark_id not in self.llm_client.arena.get('objects', {})
+                        and not valid_unknown_sweep)
                     or interp.nav2_goal is None):
                 self.state = MissionState.PREPARATION
                 raise ValueError('LLM должна выбрать известный ориентир из проверенной карты')
@@ -699,7 +706,8 @@ class MissionStateMachine:
             arena = getattr(self.llm_client, 'arena', None) or load_arena()
             self.blocked_cells = {tuple(c) for c in arena.get('blocked_cells', [])}
             self.dynamic_blocked_cells = set()
-            self.waypoints_queue = self._order_waypoints_from_robot(raw_waypoints)[:4]
+            ordered_wps = self._order_waypoints_from_robot(raw_waypoints)
+            self.waypoints_queue = ordered_wps if valid_unknown_sweep else ordered_wps[:4]
             if not self.waypoints_queue:
                 self.state = MissionState.PREPARATION
                 self.llm_parsed = False
@@ -769,6 +777,12 @@ class MissionStateMachine:
                 self._log("WARN", "Старт доступен после интерпретации задания")
                 return
             if not self.mock_mode:
+                if not self.evacuation.is_in_official_start_cell(self.robot_x, self.robot_y):
+                    self._log(
+                        "ERROR",
+                        f"Старт отклонён: робот ({self.robot_x:.2f}, {self.robot_y:.2f}) вне официальной стартовой ячейки"
+                    )
+                    return
                 arena = self.llm_client.arena
                 from brain.semantic_map import validate_snapshot
                 try:
@@ -1043,6 +1057,8 @@ class MissionStateMachine:
                             f"{self.current_waypoint.name} (X={self.current_waypoint.x:.2f}м, Y={self.current_waypoint.y:.2f}м)..."
                         )
                 else:
+                    if self.evacuation.expand_search_to_arena():
+                        return
                     self._log("NAV", "Все ячейки проверены, QR-код не найден. Возврат на базу в стартовую ячейку [0.4, 0.4]...")
                     self.evacuation.return_home('Область поиска осмотрена; фигурка не найдена')
             else:
@@ -1250,6 +1266,8 @@ class MissionStateMachine:
                 self.state = MissionState.NAVIGATING_TO_LANDMARK
                 self._publish_goal_pose(self.current_waypoint)
                 return
+            if self.evacuation.expand_search_to_arena():
+                return
             self.evacuation.return_home('Все доступные точки осмотрены или заблокированы')
             return
         index = self.current_waypoint_idx + (0 if include_current else 1)
@@ -1262,6 +1280,8 @@ class MissionStateMachine:
                 self._log('NAV', f'Пропуск недоступной точки {wp.cell}')
         self.waypoints_queue = prefix + reordered
         if not reordered:
+            if self.evacuation.expand_search_to_arena():
+                return
             self.evacuation.return_home('Все доступные точки осмотрены или заблокированы')
             return
         self.current_waypoint_idx = index

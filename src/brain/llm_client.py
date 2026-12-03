@@ -118,6 +118,15 @@ ALLOWED_TARGET_IDS = [
 
 
 STATIC_TARGET_IDS = ["yellow_building", "parking", "blue_building", "river", "bridges"]
+VALID_LOCAL_OBJECT_IDS = [
+    "tanker_truck",
+    "fallen_tree",
+    "car_jam",
+    "debris_pvc",
+    "bus_stop",
+    "trash_bin",
+    "yellow_building_debris",
+]
 STATIC_PATTERNS = {
     "blue_building": r"\b(?:(?:син\w*|голуб\w*)\s+(?:здани\w*|дом\w*)|(?:здани\w*|дом\w*)\s+(?:син\w*|голуб\w*))\b",
     "yellow_building": r"\b(?:желт\w*\s+(?:здани\w*|дом\w*)|(?:здани\w*|дом\w*)\s+желт\w*)\b",
@@ -170,7 +179,14 @@ def validate_nav2_goal(goal: Any, _landmark_id: str, arena: Dict[str, Any]) -> O
     values = [goal[k] for k in ('x', 'y', 'yaw')]
     if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in values):
         raise ValueError('nav2_goal coordinates must be finite numbers')
-    candidates = arena.get('objects', {}).get(_landmark_id, {}).get('goals', [])
+    if _landmark_id == "unknown":
+        candidates = [
+            p
+            for static_id in STATIC_TARGET_IDS
+            for p in arena.get('objects', {}).get(static_id, {}).get('goals', [])
+        ]
+    else:
+        candidates = arena.get('objects', {}).get(_landmark_id, {}).get('goals', [])
     match = next((p for p in candidates if all(abs(a-b) < 1e-4 for a, b in zip(values, p))), None)
     if match is None:
         raise ValueError('nav2_goal is not an allowed approach pose on the map')
@@ -198,8 +214,30 @@ def validate_nav2_goals(goals: Any, target_id: str, arena: Dict[str, Any]) -> Li
     return res
 
 
+def arena_sweep_goals(arena: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Return deduplicated valid inspection poses covering all static landmarks on the arena."""
+    goals: List[Dict[str, Any]] = []
+    seen_cells: set[Tuple[int, int]] = set()
+    cell_size = float(arena.get('cell_size_m', 0.8))
+    for static_id in STATIC_TARGET_IDS:
+        for g in default_nav2_goals(static_id, arena):
+            try:
+                valid = validate_nav2_goal(g, static_id, arena)
+            except Exception:
+                valid = None
+            if valid is None:
+                continue
+            cell = (int(valid['x'] / cell_size), int(valid['y'] / cell_size))
+            if cell not in seen_cells:
+                seen_cells.add(cell)
+                goals.append(valid)
+    return goals
+
+
 def default_nav2_goals(target_id: str, arena: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Return all configured approach poses for the target object (e.g. all 4 inspection points)."""
+    if target_id == "unknown":
+        return arena_sweep_goals(arena)
     goals = arena.get('objects', {}).get(target_id, {}).get('goals', [])
     if not goals and target_id == LandmarkID.PANEL_HOUSE.value:
         goals = arena.get('objects', {}).get('yellow_building', {}).get('goals', [])
@@ -326,7 +364,9 @@ class CommandInterpretation:
 
     def is_valid(self) -> bool:
         """Проверка валидности ориентира или объекта карты."""
-        return self.target_landmark_id in STATIC_TARGET_IDS
+        if self.target_landmark_id in STATIC_TARGET_IDS:
+            return True
+        return self.target_landmark_id == "unknown" and self.local_object_id in VALID_LOCAL_OBJECT_IDS
 
 
 # Системный промпт с описанием правил и ориентиров полигона
@@ -357,7 +397,7 @@ OLLAMA_JSON_SCHEMA = {
         },
         "local_object_id": {
             "type": ["string", "null"],
-            "enum": ['tanker_truck', 'fallen_tree', 'car_jam', 'debris_pvc', 'bus_stop', 'trash_bin', None]
+            "enum": VALID_LOCAL_OBJECT_IDS + [None]
         },
     },
     "required": ["target_landmark_id", "search_strategy", "reasoning", "local_object_id"],
@@ -463,19 +503,29 @@ class LLMClient:
             strategy = parsed_json.get("search_strategy", "inspect_perimeter_4_points").strip()
             reasoning = parsed_json.get("reasoning", "").strip()
 
-            # Валидация ID ориентира (поддерживает как регламентные, так и статичные элементы арены)
-            if landmark_id not in STATIC_TARGET_IDS:
-                raise ValueError(f"Неизвестный target_landmark_id: '{landmark_id}'")
-            # Точки осмотра берутся только из карты выбранного статичного объекта.
-            valid_goals = default_nav2_goals(landmark_id, self.arena)
-            if not valid_goals:
-                raise ValueError("У ориентира нет точек осмотра на карте")
-            valid_goals = [validate_nav2_goal(g, landmark_id, self.arena) for g in valid_goals]
+            local_object = parsed_json.get('local_object_id')
+            if isinstance(local_object, str):
+                local_object = local_object.strip().lower() or None
+            if local_object is not None and local_object not in VALID_LOCAL_OBJECT_IDS:
+                raise ValueError("Неизвестный локальный объект")
+
+            # Валидация ID ориентира (поддерживает статичные элементы арены или 'unknown' с подвижным объектом)
+            if landmark_id == "unknown":
+                if not local_object:
+                    raise ValueError("target_landmark_id='unknown' допустим только при заданном local_object_id")
+                valid_goals = arena_sweep_goals(self.arena)
+                if not valid_goals:
+                    raise ValueError("На карте нет доступных точек обзора арены")
+            else:
+                if landmark_id not in STATIC_TARGET_IDS:
+                    raise ValueError(f"Неизвестный target_landmark_id: '{landmark_id}'")
+                # Точки осмотра берутся только из карты выбранного статичного объекта.
+                valid_goals = default_nav2_goals(landmark_id, self.arena)
+                if not valid_goals:
+                    raise ValueError("У ориентира нет точек осмотра на карте")
+                valid_goals = [validate_nav2_goal(g, landmark_id, self.arena) for g in valid_goals]
             goal = valid_goals[0]
             waypoints = list(valid_goals)
-            local_object = parsed_json.get('local_object_id')
-            if local_object is not None and local_object not in [v.value for v in LandmarkID if v != LandmarkID.BRIDGES]:
-                raise ValueError("Неизвестный локальный объект")
             strategy = "inspect_perimeter"
             # Дашборд показывает итоговый маршрут, а не выдуманные моделью координаты.
             parsed_json.update(search_strategy=strategy, nav2_goals=valid_goals,

@@ -95,6 +95,7 @@ def setup(context, temporary):
     params = navigation_params(
         yaml.safe_load((nav2 / 'config/nav2_params.yaml').read_text()), speed_limit)
     params['bt_navigator']['ros__parameters'].update(
+        default_server_timeout=500,  # milliseconds for action acknowledgement on Orin
         default_nav_to_pose_bt_xml=str(bringup / 'config/navigate_depth_to_pose.xml'),
         goal_reached_tol=GOAL_APPROACH_DISTANCE,
     )

@@ -30,6 +30,18 @@ def filter_depth(depth, height_per_meter, camera_height, max_height, preserve_fo
         nearest = cv2.erode(np.where(measured, depth, np.float32(100.0)), KERNEL)
         median = cv2.medianBlur(np.where(measured, depth, np.float32(0.0)), 3)
         valid &= depth - nearest <= 0.05 + 0.02 * depth
+        # A single near pixel can project several centimetres above the floor.
+        # Require one adjacent depth sample at the same range; narrow edges survive.
+        tolerance = 0.008 + 0.005 * depth
+        supported = np.zeros_like(measured)
+        for axis in (0, 1):
+            values = np.swapaxes(depth, 0, axis)
+            hits = np.swapaxes(supported, 0, axis)
+            limits = np.swapaxes(tolerance, 0, axis)
+            close = np.abs(values[1:] - values[:-1]) <= np.minimum(limits[1:], limits[:-1])
+            hits[1:] |= close
+            hits[:-1] |= close
+        valid &= supported
         valid &= (median == 0) | (median - depth <= 0.12)
         return valid & (cv2.erode(measured.astype(np.uint8), KERNEL) != 0)
     edges = np.zeros(depth.shape, dtype=np.uint8)

@@ -41,6 +41,18 @@ def sync_map_to_pi(runner: Runner, map_path: Path, ramp_profile: Optional[Path] 
             raise RuntimeError(f'Не удалось передать карту на Pi: {result.stderr}')
 
 
+def release_preview_camera(runner: Runner) -> None:
+    """Let Navigate own the D435 when a standalone preview camera is running."""
+    result = runner.run_remote_ssh(
+        'if tmux has-session -t =ijk-yolo-camera 2>/dev/null; then '
+        'tmux send-keys -t =ijk-yolo-camera: C-c || exit 1; '
+        'for i in 1 2 3 4 5 6 7 8 9 10; do '
+        'tmux has-session -t =ijk-yolo-camera 2>/dev/null || exit 0; sleep 0.5; done; '
+        'exit 1; fi', timeout=9)
+    if result.returncode:
+        raise RuntimeError('Не удалось освободить D435 для Navigate. ' + result.stderr.strip())
+
+
 def camera_rviz_config(source: Path, destination: Path) -> Path:
     config = yaml.safe_load(source.read_text(encoding='utf-8'))
     for display in config['Visualization Manager']['Displays']:
@@ -134,6 +146,7 @@ def run_navigate(
             runner.run_local_process(command + [f"map:={map_file}", "mock_hardware:=true",
                                                 "enable_lidar:=false", "replay:=true"])
         elif runner.robot_ip:
+            release_preview_camera(runner)
             command += [f"map:={runner.remote_ws}/src/nav2/maps/{map_file.name}"]
             runner.start_remote_launch(shlex.join(command))
     else:
