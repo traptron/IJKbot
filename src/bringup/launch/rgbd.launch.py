@@ -115,21 +115,17 @@ def generate_launch_description():
     ])
     live_camera = NotSubstitution(LaunchConfiguration('replay'))
     ramp_navigation = LaunchConfiguration('ramp_navigation')
-    camera = IncludeLaunchDescription(
-        PythonLaunchDescriptionSource([
-            FindPackageShare('realsense2_camera'), '/launch/rs_launch.py',
-        ]),
-        launch_arguments={
-            'camera_name': 'camera',
-            'camera_namespace': '',
-            'rgb_camera.color_profile': LaunchConfiguration('color_profile'),
-            'depth_module.depth_profile': LaunchConfiguration('depth_profile'),
-            'enable_color': 'true',
-            'enable_depth': 'true',
-            'align_depth.enable': align_color_depth,
-            'enable_sync': align_color_depth,
-            'pointcloud.enable': 'false',
-        }.items(),
+    camera = Node(
+        package='bringup', executable='sensor_supervisor.py',
+        arguments=['camera'], name='camera', namespace='/', output='screen',
+        parameters=[{
+            'rgb_camera.color_profile': ParameterValue(LaunchConfiguration('color_profile'), value_type=str),
+            'depth_module.depth_profile': ParameterValue(LaunchConfiguration('depth_profile'), value_type=str),
+            'enable_color': True, 'enable_depth': True,
+            'align_depth.enable': ParameterValue(align_color_depth, value_type=bool),
+            'enable_sync': ParameterValue(align_color_depth, value_type=bool),
+            'pointcloud.enable': False,
+        }],
         condition=IfCondition(AndSubstitution(live_camera, NotSubstitution(ramp_navigation))),
     )
     ramp_camera = Node(
@@ -148,7 +144,7 @@ def generate_launch_description():
         DeclareLaunchArgument('replay', default_value='false'),
         DeclareLaunchArgument('use_sim_time', default_value='false'),
         DeclareLaunchArgument('color_profile', default_value='1920x1080x15'),
-        DeclareLaunchArgument('depth_profile', default_value='848x480x15'),
+        DeclareLaunchArgument('depth_profile', default_value='640x480x15'),
         DeclareLaunchArgument('mapping_3d', default_value='false'),
         DeclareLaunchArgument('depth_navigation', default_value='false'),
         DeclareLaunchArgument('ramp_navigation', default_value='false'),
@@ -168,7 +164,7 @@ def generate_launch_description():
                 [FindPackageShare('bringup'), '/config/mapping_camera.yaml'],
                 {'max_fps': ParameterValue(PythonExpression([
                     '5.0 if "', LaunchConfiguration('depth_navigation'), '" == "true" or "',
-                    LaunchConfiguration('ramp_navigation'), '" == "true" else 0.0',
+                    LaunchConfiguration('ramp_navigation'), '" == "true" else 3.0',
                 ]), value_type=float)},
             ],
         ),

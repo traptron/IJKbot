@@ -179,8 +179,9 @@ def generate_launch_description():
     )
 
     rplidar_node = Node(
-        package='sllidar_ros2',
-        executable='sllidar_node',
+        package='bringup',
+        executable='sensor_supervisor.py',
+        arguments=['lidar'],
         name='rplidar_a2m8',
         output='screen',
         parameters=[{

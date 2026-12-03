@@ -56,7 +56,7 @@ class ControlCenterServer(ControlServices):
         self.switching_mode = False
         self.save_task = None
         self.save_proc = None
-        self.save_timeout = 30
+        self.save_timeout = 90
         self.log_history = deque(maxlen=300)
         self.log_clients = set()
         self.teleop_client = None
@@ -250,6 +250,7 @@ class ControlCenterServer(ControlServices):
         ws = web.WebSocketResponse(heartbeat=20, max_msg_size=2_100_000)
         await ws.prepare(request)
         self.yolo_clients.add(ws)
+        self.bridge.camera_view(True)
         try:
             previous_stamp = None
             while not ws.closed:
@@ -268,6 +269,7 @@ class ControlCenterServer(ControlServices):
                 except asyncio.TimeoutError:
                     pass
         finally:
+            self.bridge.camera_view(False)
             self.yolo_clients.discard(ws)
             await ws.close()
         return ws
@@ -631,7 +633,8 @@ class ControlCenterServer(ControlServices):
         ], 'Не удалось получить /map или сохранить карту. Подробности в журнале.')
         if self.active_profile == 'mapping' and self.active_options.get('terrain_3d'):
             await self.run_map_command([
-                'ros2', 'run', 'terrain', 'saved_cloud_preview.py', 'capture', str(target.with_suffix('.yaml')),
+                'ros2', 'run', 'terrain', 'saved_cloud_preview.py', 'capture',
+                '--timeout', '30', str(target.with_suffix('.yaml')),
             ], 'Не удалось сохранить 3D-слой RTAB-Map. Подробности в журнале.')
 
     async def run_map_command(self, args, failure):
@@ -699,7 +702,7 @@ class ControlCenterServer(ControlServices):
             job['state'], job['error'] = 'cancelled', 'Сохранение отменено'
         except Exception as exc:
             job['state'] = 'failed'
-            job['error'] = 'Тайм-аут сохранения (30 секунд)' if isinstance(exc, asyncio.TimeoutError) else str(exc)
+            job['error'] = f'Тайм-аут сохранения ({self.save_timeout:g} секунд)' if isinstance(exc, asyncio.TimeoutError) else str(exc)
             await self.log('Ошибка сохранения карты: ' + job['error'])
 
     async def cancel_save(self):

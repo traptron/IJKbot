@@ -221,3 +221,25 @@ class NavigationTests(unittest.IsolatedAsyncioTestCase):
         await self.nav.interrupt('paused')
         self.assertTrue(self.nav.cancel_uncertain)
         with self.assertRaises(ValueError):await self.nav.start('room.yaml','fp',[{'x':2,'y':1,'yaw':0}],'Замена')
+
+
+class CameraDemandTests(unittest.TestCase):
+    def test_video_subscription_exists_only_while_viewers_are_connected(self):
+        from unittest.mock import Mock
+        bridge = Bridge(None, mock=True)
+        bridge.node = Mock()
+        subscription = bridge.node.create_subscription.return_value
+        bridge.update_camera_subscription()
+        bridge.node.create_subscription.assert_not_called()
+        bridge.camera_view(True)
+        bridge.camera_view(True)
+        bridge.update_camera_subscription()
+        self.assertEqual(bridge.node.create_subscription.call_args.args[1],
+                         '/navigation/camera/image/compressed')
+        bridge.camera_view(False)
+        bridge.update_camera_subscription()
+        bridge.node.destroy_subscription.assert_not_called()
+        bridge.camera_view(False)
+        bridge.update_camera_subscription()
+        bridge.node.destroy_subscription.assert_called_once_with(subscription)
+        self.assertIsNone(bridge.camera_frame())
