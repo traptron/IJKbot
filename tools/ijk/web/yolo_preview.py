@@ -37,11 +37,12 @@ class YoloPreview:
         self.model_path: str | None = None
         self.dataset_path: str | None = None
         self.names: list[str] = []
+        self.error: str | None = None
 
     def status(self) -> dict:
         with self._lock:
             return {'ready': self._model is not None, 'model_path': self.model_path,
-                    'dataset_path': self.dataset_path, 'names': list(self.names)}
+                    'dataset_path': self.dataset_path, 'names': list(self.names), 'error': self.error}
 
     def configure(self, model_path: str, dataset_path: str | None = None) -> dict:
         weights = Path(model_path).expanduser().resolve()
@@ -68,6 +69,7 @@ class YoloPreview:
             self.model_path = str(weights)
             self.dataset_path = str(Path(dataset_path).expanduser().resolve()) if dataset_path else None
             self.names = names if names is not None else [str(name) for name in model_names]
+            self.error = None
         return self.status()
 
     def predict(self, jpeg: bytes, confidence: float, image_size: int) -> dict:

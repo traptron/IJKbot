@@ -24,7 +24,7 @@
     qs('#yolo-preview-state').textContent = config.ready ? `Готова · ${config.names.length} кл.` : 'Модель не загружена';
     if (config.model_path) qs('#yolo-model-path').value = config.model_path;
     if (config.dataset_path) qs('#yolo-dataset-path').value = config.dataset_path;
-    modelStatus(config.ready ? `Модель: ${config.model_path}` : 'Укажите локальные пути к весам и конфигурации датасета.');
+    modelStatus(config.ready ? `Модель: ${config.model_path}` : (config.error || 'Укажите локальные пути к весам и конфигурации датасета.'), Boolean(config.error));
     const list = qs('#yolo-classes');
     list.replaceChildren();
     for (const [index, name] of config.names.entries()) {

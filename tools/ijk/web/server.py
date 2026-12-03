@@ -36,7 +36,7 @@ STATIC = Path(__file__).parent / 'static'
 PROFILES = {'competition', 'showcase', 'teleop', 'mapping', 'navigate'}
 BENCH = {'lidar', 'camera', 'qr', 'driver'}
 DEFAULT_YOLO_MODEL = ROOT / 'models/victim_trial/best.pt'
-DEFAULT_YOLO_DATASET = ROOT / 'datasets/lol_victim_trial_v3/data.yaml'
+DEFAULT_YOLO_DATASET = ROOT / 'models/victim_trial/data.yaml'
 
 
 class ControlCenterServer(ControlServices):
@@ -115,6 +115,7 @@ class ControlCenterServer(ControlServices):
                                         str(DEFAULT_YOLO_MODEL), str(DEFAULT_YOLO_DATASET))
                 await self.log('YOLO предпросмотр: локальная модель victim готова')
             except Exception as exc:
+                self.yolo_preview.error = str(exc)
                 await self.log(f'YOLO предпросмотр: не удалось загрузить локальную модель: {exc}')
         self.watchdog_task = asyncio.create_task(self.watchdog())
         self.control_task = asyncio.create_task(self.control_tick())

@@ -70,7 +70,7 @@ class WebControlTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_yolo_preview_stream_in_existing_ui(self):
         response = await self.client.get('/api/yolo/preview')
-        self.assertFalse((await response.json())['ready'])
+        self.assertIn('ready', await response.json())
         self.assertEqual((await self.client.get('/static/yolo-preview.js')).status, 200)
         page = await (await self.client.get('/')).text()
         self.assertIn('id="yolo-stage"', page)
