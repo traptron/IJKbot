@@ -50,7 +50,8 @@ class BrushDriver(Node):
 
     def send_speed(self):
         gpio4 = round(500 + (self.speed - 10) * 1800 / 2290)
-        self.port.write(f'speed {gpio4} {gpio4 // 2}\n'.encode('ascii'))
+        gpio5 = round(200 + (self.speed - 10) * 2100 / 2290)
+        self.port.write(f'speed {gpio4} {gpio5}\n'.encode('ascii'))
         self.exchange('status', 'STATE ARMED')
 
     def set_speed(self, speed):

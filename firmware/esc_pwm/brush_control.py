@@ -67,7 +67,7 @@ class Settings:
     ramp_up: float = 20.0
     ramp_down: float = 40.0
     ramped: bool = False
-    sync_ratio5: float = 0.5
+    sync_ratio5: float | None = None
 
     def __post_init__(self) -> None:
         for value in (self.max_speed, self.idle_speed, self.clean_speed, self.step):
@@ -82,7 +82,7 @@ class Settings:
         for value, maximum in ((self.ramp_up, 50), (self.ramp_down, 100)):
             if not math.isfinite(value) or not 0 < value <= maximum:
                 raise ValueError(f'Параметр должен быть положительным и не больше {maximum}')
-        if not math.isfinite(self.sync_ratio5) or not 0 < self.sync_ratio5 <= 1:
+        if self.sync_ratio5 is not None and not (0 < self.sync_ratio5 <= 1):
             raise ValueError('Коэффициент GPIO5 должен быть больше 0 и не больше 1')
 
 
@@ -259,7 +259,10 @@ class BrushConsole:
         fraction = max(0, value - CALIBRATED_START) / (HARD_SPEED_LIMIT - CALIBRATED_START)
         gpio4 = round(GPIO4_START_COMMAND + fraction * (HARD_SPEED_LIMIT - GPIO4_START_COMMAND))
         gpio4 = min(self.settings.max_speed, gpio4)
-        return Speeds(gpio4, int(gpio4 * self.settings.sync_ratio5) if self.channels == 'both' else 0)
+        gpio5 = min(self.settings.max_speed, round(200 + fraction * (HARD_SPEED_LIMIT - 200)))
+        if self.settings.sync_ratio5 is not None:
+            gpio5 = int(gpio4 * self.settings.sync_ratio5)
+        return Speeds(gpio4, gpio5 if self.channels == 'both' else 0)
 
     def status(self) -> str:
         state = 'ARMED' if self.armed else 'WAIT ARM' if self.pending_arm else 'STOP'
@@ -308,7 +311,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--idle-speed', type=int, default=1000)
     parser.add_argument('--clean-speed', type=int, default=2300)
     parser.add_argument('--step', type=int, default=10)
-    parser.add_argument('--sync-ratio5', type=float, default=.5,
+    parser.add_argument('--sync-ratio5', type=float, default=None,
                         help='GPIO5 / GPIO4 в режиме both; 500:250 даёт 0.5')
     parser.add_argument('--ramp', action='store_true', help='Плавное изменение вместо прямых шагов')
     parser.add_argument('--ramp-up', type=float, default=20, help='Единиц задания в секунду, до 50')
@@ -336,7 +339,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f'Шкала 0..{settings.max_speed}. Первый +: {settings.step}. До Esc/STOP.')
             print(f'Режим: {"плавный" if settings.ramped else "инкрементальный"}; '
                   f'шаг {settings.step}; предел {settings.max_speed} ({pulse_us(settings.max_speed)} мкс).')
-            print(f'В режиме b/both: GPIO4 по стартовой калибровке, GPIO5=GPIO4×{settings.sync_ratio5:g}; '
+            print(f'В режиме b/both: GPIO4 по стартовой калибровке, GPIO5 по калибровке или --sync-ratio5; '
                   'это начальная компенсация, без измерения RPM. В режиме 5 задание прямое.')
             tty.setcbreak(fd)
             run(console, fd)
