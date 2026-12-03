@@ -92,6 +92,14 @@ def show_interactive_menu() -> str:
 
 def ensure_ui_environment(arguments: List[str], mock: bool) -> bool:
     """Re-run the web UI inside the ROS Pixi environment when needed."""
+    yolo_python = REPO_ROOT / '.venv-yolo/bin/python'
+    local_weights = REPO_ROOT / 'models/victim_trial/best.pt'
+    if (local_weights.is_file() and yolo_python.is_file()
+            and importlib.util.find_spec('ultralytics') is None
+            and os.environ.get('IJK_UI_YOLO_REEXEC') != '1'):
+        environment = os.environ.copy()
+        environment['IJK_UI_YOLO_REEXEC'] = '1'
+        os.execve(str(yolo_python), [str(yolo_python), str(Path(__file__).resolve()), *arguments], environment)
     required = ["aiohttp", "PIL", "pydantic"] if mock else ["aiohttp", "PIL", "pydantic", "rclpy", "geometry_msgs"]
     missing = [name for name in required if importlib.util.find_spec(name) is None]
     if not missing:

@@ -1,9 +1,12 @@
 """Web control center HTTP and motion safety checks without robot hardware."""
 import asyncio
+from io import BytesIO
 import unittest
 import sys
 import tempfile
+from types import SimpleNamespace
 import yaml
+import pytest
 from PIL import Image
 from pathlib import Path
 
@@ -14,6 +17,16 @@ from tools.ijk.config import IjkConfig
 from tools.ijk.web.server import ControlCenterServer
 from tools.ijk.web.maps import MapCatalog
 from tools.ijk.web.annotations import Annotations
+from tools.ijk.web.yolo_preview import dataset_names
+
+
+def test_yolo_dataset_names(tmp_path):
+    config = tmp_path / 'data.yaml'
+    config.write_text('names:\n  0: victim\n  1: bridge\n', encoding='utf-8')
+    assert dataset_names(str(config)) == ['victim', 'bridge']
+    config.write_text('names:\n  1: bridge\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='Индексы'):
+        dataset_names(str(config))
 
 
 class WebControlTests(unittest.IsolatedAsyncioTestCase):
@@ -54,6 +67,40 @@ class WebControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.get('/')).status, 200)
         self.assertEqual((await self.client.get('/static/app.js')).status, 200)
         self.assertEqual((await self.client.post('/api/estop', headers={'Origin': 'http://other.example'})).status, 403)
+
+    async def test_yolo_preview_stream_in_existing_ui(self):
+        response = await self.client.get('/api/yolo/preview')
+        self.assertFalse((await response.json())['ready'])
+        self.assertEqual((await self.client.get('/static/yolo-preview.js')).status, 200)
+        page = await (await self.client.get('/')).text()
+        self.assertIn('id="yolo-stage"', page)
+
+        class Scalar:
+            def __init__(self, value): self.value = value
+            def item(self): return self.value
+
+        class Coords:
+            def __getitem__(self, index): return self
+            def tolist(self): return [8, 4, 24, 12]
+
+        box = SimpleNamespace(cls=Scalar(0), conf=Scalar(.9), xyxy=Coords())
+        self.center.yolo_preview._model = SimpleNamespace(
+            predict=lambda *args, **kwargs: [SimpleNamespace(boxes=[box])])
+        self.center.yolo_preview.names = ['victim']
+        frame = BytesIO()
+        Image.new('RGB', (32, 16)).save(frame, format='JPEG')
+        ws = await self.client.ws_connect('/ws/yolo/preview?source=browser&confidence=0.35&image_size=640')
+        await ws.send_bytes(frame.getvalue())
+        result = await asyncio.wait_for(ws.receive_json(), 2)
+        self.assertEqual(result['detections'][0]['label'], 'victim')
+        self.assertEqual(result['detections'][0]['box'], [.25, .25, .75, .75])
+        await ws.close()
+        self.center.bridge.camera_frame = lambda: (1.0, frame.getvalue())
+        robot_ws = await self.client.ws_connect('/ws/yolo/preview?source=robot')
+        robot_result = await asyncio.wait_for(robot_ws.receive_json(), 2)
+        self.assertEqual(robot_result['detections'][0]['label'], 'victim')
+        self.assertTrue(robot_result['jpeg'].startswith('/9j/'))
+        await robot_ws.close()
 
     async def test_camera_capture_controls_and_mock_guard(self):
         response = await self.client.get('/api/camera/recording')

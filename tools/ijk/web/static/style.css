@@ -1072,3 +1072,31 @@ header .danger{margin-left:0}
 @media(max-width:700px){header{gap:8px}.mode-toggle{gap:4px;font-size:11px}.brand-area{gap:8px}.danger{padding:8px;font-size:11px;gap:4px}}
 .estop-short{display:none}
 @media(max-width:700px){.estop-label{display:none}.estop-short{display:inline}}
+
+/* YOLO dataset inspection in the existing bench page. */
+.yolo-preview{margin-top:28px}
+.yolo-preview .cardhead{align-items:center;gap:12px}
+.yolo-preview .cardhead h3{margin:2px 0 0}
+.yolo-preview .badge{white-space:nowrap}
+.yolo-preview .badge[data-state=live]{color:var(--accent);border-color:#5b823c}
+.yolo-config{display:grid;grid-template-columns:1fr 1fr auto;align-items:end;gap:12px;margin:18px 0 8px}
+.yolo-config label,.yolo-controls label{margin:0 0 6px}
+.yolo-config .text-input{width:100%;min-width:0}
+.yolo-controls{display:grid;grid-template-columns:minmax(170px,1.3fr) minmax(150px,1fr) minmax(100px,.65fr) auto;align-items:end;gap:12px;margin:20px 0 14px}
+.yolo-controls select{width:100%}
+.yolo-controls input[type=range]{width:100%;height:40px;margin:0;accent-color:var(--accent)}
+.yolo-buttons{display:flex;gap:8px;white-space:nowrap}
+.yolo-stage{position:relative;display:grid;place-items:center;min-height:320px;overflow:hidden;border:1px solid var(--border);border-radius:10px;background:#0d0e10}
+.yolo-stage video,.yolo-stage img{display:block;width:100%;height:auto;max-height:68vh;object-fit:contain}
+.yolo-stage video[hidden],.yolo-stage img[hidden]{display:none}
+.yolo-stage canvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+#yolo-empty{position:absolute;color:var(--muted);text-align:center;padding:18px}
+.yolo-stage:has(video:not([hidden])),.yolo-stage:has(img:not([hidden])){min-height:0}
+.yolo-footer{display:flex;justify-content:space-between;gap:12px;padding:11px 1px;color:var(--secondary);font-size:12px}
+.yolo-detections{display:flex;flex-wrap:wrap;gap:8px;min-height:20px}
+.yolo-detection,.yolo-class{display:inline-flex;align-items:center;gap:7px;padding:5px 8px;border:1px solid var(--border);border-radius:6px;background:var(--raised);font-size:12px}
+.yolo-swatch{display:inline-block;width:8px;height:8px;border-radius:2px}
+.yolo-classes{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}
+.yolo-class{font-size:11px;color:var(--secondary)}
+@media(max-width:1100px){.yolo-config{grid-template-columns:1fr 1fr}.yolo-config button{grid-column:1/-1}.yolo-controls{grid-template-columns:1fr 1fr}.yolo-buttons{grid-column:1/-1}}
+@media(max-width:650px){.yolo-config,.yolo-controls{grid-template-columns:1fr}.yolo-config button,.yolo-buttons{grid-column:auto}.yolo-footer{display:block}.yolo-footer span{display:block}}

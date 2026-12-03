@@ -47,6 +47,8 @@ class Bridge:
     def __init__(self, config, mock, robot_ip=None):
         self.node, self.error, self.executor = None, None, None
         self.mock = mock
+        self.camera_lock = threading.Lock()
+        self.latest_camera_jpeg = None
         self.telemetry = Telemetry()
         self.client_id = uuid.uuid4().hex
         self.own_goals = set()
@@ -71,7 +73,7 @@ class Bridge:
             from std_msgs.msg import String
             from geometry_msgs.msg import Twist, PoseWithCovarianceStamped
             from nav_msgs.msg import Odometry
-            from sensor_msgs.msg import LaserScan
+            from sensor_msgs.msg import LaserScan, CompressedImage
             from diagnostic_msgs.msg import DiagnosticArray
             from action_msgs.msg import GoalStatusArray
             from action_msgs.srv import CancelGoal
@@ -94,6 +96,8 @@ class Bridge:
             self.cancel_all=self.node.create_client(CancelGoal,'/navigate_to_pose/_action/cancel_goal')
             self.node.create_subscription(Odometry, '/odom', self.odom, qos_profile_sensor_data)
             self.node.create_subscription(LaserScan, '/scan', self.scan, qos_profile_sensor_data)
+            self.node.create_subscription(CompressedImage, '/camera/color/image_raw/compressed',
+                                          self.camera_image, qos_profile_sensor_data)
             self.node.create_subscription(DiagnosticArray, '/diagnostics', self.diagnostics, 10)
             self.node.create_subscription(PoseWithCovarianceStamped, '/amcl_pose', lambda m:self.telemetry.put('amcl',{'received':True}), qos_profile_sensor_data)
             for topic,key in [('/ijk/system','system'),('/ijk/web/guard','guard')]:
@@ -117,6 +121,20 @@ class Bridge:
             message = self.Twist()
             message.linear.x, message.angular.z = float(v), float(w)
             (self.emergency if emergency else self.joy).publish(message)
+
+    def camera_image(self, msg):
+        if msg.format and 'jpeg' not in msg.format.lower() and 'jpg' not in msg.format.lower():
+            return
+        data = bytes(msg.data)
+        if len(data) > 2_000_000 or not data.startswith(b'\xff\xd8'):
+            return
+        with self.camera_lock:
+            self.latest_camera_jpeg = (time.monotonic(), data)
+
+    def camera_frame(self):
+        with self.camera_lock:
+            frame = self.latest_camera_jpeg
+        return frame if frame and time.monotonic() - frame[0] < 2 else None
 
     def lease(self,kind,token,seq):
         if self.mock:
