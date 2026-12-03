@@ -46,3 +46,21 @@ git -C "$repo_root" archive HEAD src/vision | gzip -1 | \
 ssh "${ssh_opts[@]}" "$user@$host" \
   "bash -lc 'set -e; source /opt/ros/jazzy/setup.bash; source \"$remote_ws/install/setup.bash\"; cd \"$preview_ws\"; colcon build --packages-select vision --symlink-install --event-handlers console_direct+'"
 echo "Бортовой ROS-пакет vision собран: $preview_ws/install"
+
+if ! ssh "${ssh_opts[@]}" "$user@$host" \
+  "PYTHONPATH='$preview_ws/python' python3 -c 'import cv2; assert cv2.__version__ == \"4.14.0\"'" 2>/dev/null; then
+  wheel_cache="${XDG_CACHE_HOME:-$HOME/.cache}/ijkbot/orin-wheels"
+  mkdir -p "$wheel_cache"
+  python3 -m pip download --only-binary=:all: --no-deps \
+    --platform manylinux_2_17_aarch64 --python-version 312 --implementation cp --abi cp312 \
+    -d "$wheel_cache" 'opencv-python-headless==4.14.0.94'
+  wheel="$(find "$wheel_cache" -maxdepth 1 -name 'opencv_python_headless-4.14.0.94-*aarch64.whl' -print -quit)"
+  if [[ -z "$wheel" ]]; then
+    echo 'Не найден пакет OpenCV для Orin' >&2
+    exit 1
+  fi
+  scp "${scp_opts[@]}" "$wheel" "$user@$host:/tmp/"
+  ssh "${ssh_opts[@]}" "$user@$host" \
+    "python3 -m pip install --no-deps --target '$preview_ws/python' '/tmp/${wheel##*/}'"
+fi
+echo "OpenCV для YOLO готов в $preview_ws/python"

@@ -40,8 +40,10 @@ class OrinYoloPreview:
                 or '\x00' in model_path or model_path.strip() != model_path):
             raise ValueError('Укажите абсолютный путь к .onnx, .pt или .engine на Orin')
         setup = shlex.quote(str(PurePosixPath(self.preview_ws) / 'install/setup.bash'))
+        python_dir = shlex.quote(str(PurePosixPath(self.preview_ws) / 'python'))
         runtime = (f'source /opt/ros/jazzy/setup.bash && source {setup} && '
                    f'export ROS_DOMAIN_ID={self.domain_id} && '
+                   f'export PYTHONPATH={python_dir}:"${{PYTHONPATH:-}}" && '
                    f'exec ros2 run vision navigation_camera --ros-args -p model_path:={shlex.quote(str(path))}')
         launch = shlex.join(['bash', '-lc', runtime])
         command = (f'set -e; test -f {shlex.quote(str(path))}; '
