@@ -14,7 +14,7 @@ install(DIRECTORY
   DESTINATION share/${PROJECT_NAME}
 )
 
-install(PROGRAMS scripts/brush_driver.py scripts/robot_monitor.py scripts/mapping_camera_preview.py
+install(PROGRAMS scripts/brush_driver.py scripts/sensor_supervisor.py scripts/robot_monitor.py scripts/mapping_camera_preview.py
   DESTINATION lib/${PROJECT_NAME})
 install(FILES scripts/web_guard.py DESTINATION lib/${PROJECT_NAME})
 

@@ -117,7 +117,7 @@ def run_mapping(
         runner.run_local_process(cmd)
     elif runner.robot_ip:
         print(f"[mapping] Запуск SLAM и лидара на роботе ({runner.robot_ip})...")
-        camera_preview = config.hardware.camera_type == "realsense" and not terrain_3d
+        camera_preview = False  # Mapping receives RGB-D onboard; no operator video by default.
         remote_launch = shlex.join([
             "ros2", "launch", "bringup", "mapping.launch.py", "mock_hardware:=false",
             color_profile_arg,

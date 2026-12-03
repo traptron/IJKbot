@@ -33,7 +33,7 @@ def voxel_marker(cloud: PointCloud2, max_height: float) -> Marker:
     while True:
         cells = np.floor(xyz / side).astype(np.int64)
         occupied, first = np.unique(cells, axis=0, return_index=True)
-        if len(occupied) <= 8000:
+        if len(occupied) <= 2000:
             break
         side *= 1.5
     marker.scale.x = marker.scale.y = marker.scale.z = side
@@ -65,7 +65,7 @@ class CloudPreview(Node):
         self.cloud_sub = None
         self.qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.preview = self.create_publisher(Marker, '/terrain/rviz_map', self.qos)
-        self.create_timer(2.0, self.update_view)
+        self.create_timer(4.0, self.update_view)
 
     def receive(self, cloud: PointCloud2):
         self.latest = cloud

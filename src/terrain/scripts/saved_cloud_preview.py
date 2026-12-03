@@ -83,7 +83,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=('capture', 'publish'))
     parser.add_argument('map', type=Path)
-    parser.add_argument('--timeout', type=float, default=6.)
+    parser.add_argument('--timeout', type=float, default=30.)
     parser.add_argument('--if-available', action='store_true')
     args = parser.parse_args()
     rclpy.init(args=[])

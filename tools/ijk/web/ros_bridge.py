@@ -50,6 +50,8 @@ class Bridge:
         self.camera_lock = threading.Lock()
         self.latest_camera_jpeg = None
         self.latest_yolo_status = None
+        self.camera_viewers = 0
+        self.camera_subscription = None
         self.telemetry = Telemetry()
         self.client_id = uuid.uuid4().hex
         self.own_goals = set()
@@ -100,9 +102,8 @@ class Bridge:
             self.cancel_all=self.node.create_client(CancelGoal,'/navigate_to_pose/_action/cancel_goal')
             self.node.create_subscription(Odometry, '/odom', self.odom, qos_profile_sensor_data)
             self.node.create_subscription(LaserScan, '/scan', self.scan, qos_profile_sensor_data)
-            self.node.create_subscription(CompressedImage, '/navigation/camera/image/compressed',
-                                          self.camera_image, qos_profile_sensor_data)
             self.node.create_subscription(String, '/navigation/camera/yolo_status', self.yolo_status, 10)
+            self.node.create_timer(.25, self.update_camera_subscription)
             self.node.create_subscription(DiagnosticArray, '/diagnostics', self.diagnostics, 10)
             self.node.create_subscription(PoseWithCovarianceStamped, '/amcl_pose', lambda m:self.telemetry.put('amcl',{'received':True}), qos_profile_sensor_data)
             for topic,key in [('/brushes/state','brushes'),('/ijk/system','system'),('/ijk/web/guard','guard')]:
@@ -133,6 +134,26 @@ class Bridge:
             message = self.Twist()
             message.linear.x, message.angular.z = float(v), float(w)
             (self.emergency if emergency else self.joy).publish(message)
+
+    def camera_view(self, enabled):
+        """Count explicit viewers; all DDS mutations run on the ROS executor."""
+        with self.camera_lock:
+            self.camera_viewers = max(0, self.camera_viewers + (1 if enabled else -1))
+
+    def update_camera_subscription(self):
+        from sensor_msgs.msg import CompressedImage
+        from rclpy.qos import QoSProfile, ReliabilityPolicy
+        with self.camera_lock:
+            wanted = self.camera_viewers > 0
+        if wanted and self.camera_subscription is None:
+            self.camera_subscription = self.node.create_subscription(
+                CompressedImage, '/navigation/camera/image/compressed', self.camera_image,
+                QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
+        elif not wanted and self.camera_subscription is not None:
+            self.node.destroy_subscription(self.camera_subscription)
+            self.camera_subscription = None
+            with self.camera_lock:
+                self.latest_camera_jpeg = None
 
     def camera_image(self, msg):
         if msg.format and 'jpeg' not in msg.format.lower() and 'jpg' not in msg.format.lower():

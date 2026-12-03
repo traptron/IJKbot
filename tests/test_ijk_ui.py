@@ -322,6 +322,19 @@ class WebControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(job['state'], 'succeeded')
         self.assertEqual((self.center.maps.directory / 'cloud.preview.npz').read_bytes(), b'preview')
 
+    async def test_mapping_save_budget_includes_grid_and_3d_capture(self):
+        self.assertGreaterEqual(self.center.save_timeout, 60)
+        self.center.mock = False
+        self.center.active_profile = 'mapping'
+        self.center.active_options = {'terrain_3d': True}
+        calls = []
+        async def command(args, _failure):
+            calls.append(args)
+        self.center.run_map_command = command
+        await self.center.run_map_saver(Path('/tmp/test-map'))
+        capture = calls[-1]
+        self.assertEqual(capture[capture.index('--timeout') + 1], '30')
+
     async def test_save_then_stop(self):
         self.center.active_profile = 'mapping'
         async def saver(target): self.make_map(target)
