@@ -125,7 +125,10 @@ class Bridge:
     def brush(self, command):
         if self.mock:
             if command != 'keep':
-                self.telemetry.put('brushes', {'mode': command})
+                previous = self.telemetry.snapshot()['topics']['brushes']['data'] or {}
+                speed = previous.get('speed', 0)
+                speed = max(0, min(2300, speed + {'plus': 10, 'minus': -10, 'off': -speed}.get(command, 0)))
+                self.telemetry.put('brushes', {'mode': 'running' if speed else 'off', 'speed': speed})
         elif self.node and not self.error:
             self.brush_pub.publish(self.String(data=command))
 

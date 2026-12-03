@@ -17,6 +17,7 @@ class BrushDriver(Node):
         ).value
         self.port = None
         self.mode = 'offline'
+        self.speed = 0
         self.last_keep = self.next_connect = 0.
         self.pub = self.create_publisher(String, '/brushes/state', 1)
         self.create_subscription(String, '/brushes/command', self.command, 10)
@@ -24,7 +25,7 @@ class BrushDriver(Node):
         self.create_timer(.25, self.report)
 
     def report(self):
-        self.pub.publish(String(data=json.dumps({'mode': self.mode})))
+        self.pub.publish(String(data=json.dumps({'mode': self.mode, 'speed': self.speed})))
 
     def exchange(self, command, expected):
         self.port.write((command + '\n').encode('ascii'))
@@ -44,17 +45,27 @@ class BrushDriver(Node):
             self.get_logger().warning(str(error))
         self.port = None
         self.mode = 'offline'
+        self.speed = 0
         self.next_connect = time.monotonic() + 1.
 
-    def set_mode(self, mode):
-        if mode == 'off':
+    def send_speed(self):
+        gpio4 = round(500 + (self.speed - 10) * 1800 / 2290)
+        self.port.write(f'speed {gpio4} {gpio4 // 2}\n'.encode('ascii'))
+        self.exchange('status', 'STATE ARMED')
+
+    def set_speed(self, speed):
+        speed = max(0, min(2300, speed))
+        if speed == 0:
             self.exchange('stop', 'OK STOP')
+            self.mode = 'off'
         else:
             if self.mode == 'off':
                 self.exchange('arm', 'OK ARM')
-            self.exchange('brush ' + mode, 'OK ' + mode.upper())
-        self.mode = mode
-        self.get_logger().info('Щётки: ' + mode)
+            self.speed = speed
+            self.send_speed()
+            self.mode = 'running'
+        self.speed = speed
+        self.get_logger().info(f'Щётки: задание {speed}')
         self.report()
 
     def command(self, msg):
@@ -63,11 +74,12 @@ class BrushDriver(Node):
         now = time.monotonic()
         try:
             if self.mode != 'off' and now - self.last_keep >= .35:
-                self.set_mode('off')
+                self.set_speed(0)
             if msg.data == 'keep':
                 self.last_keep = now
-            elif msg.data in ('active', 'idle', 'off'):
-                self.set_mode(msg.data)
+            elif msg.data in ('plus', 'minus', 'off'):
+                delta = {'plus': 10, 'minus': -10, 'off': -self.speed}[msg.data]
+                self.set_speed(self.speed + delta)
                 self.last_keep = now
         except OSError as exc:
             self.disconnect(exc)
@@ -84,12 +96,12 @@ class BrushDriver(Node):
             elif self.mode == 'offline' and now >= self.next_connect:
                 self.port.reset_input_buffer()
                 self.exchange('brush?', 'BRUSH1')
-                self.set_mode('off')
-            elif self.mode in ('idle', 'active'):
+                self.set_speed(0)
+            elif self.mode == 'running':
                 if now - self.last_keep >= .35:
-                    self.set_mode('off')
+                    self.set_speed(0)
                 else:
-                    self.exchange('brush ' + self.mode, 'OK ' + self.mode.upper())
+                    self.send_speed()
             elif self.mode == 'off' and now >= self.next_connect:
                 self.exchange('status', 'STATE DISARMED')
                 self.next_connect = now + .5

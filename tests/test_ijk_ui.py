@@ -101,25 +101,26 @@ class WebControlTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_brush_modes_require_teleop_and_stop_on_release(self):
         ws = await self.control_socket()
-        await ws.send_json({'type': 'brush', 'mode': 'active'})
+        await ws.send_json({'type': 'brush', 'mode': 'plus'})
         self.assertEqual((await ws.receive_json())['type'], 'error')
         self.center.active_profile = 'teleop'
         for _ in range(30):
             if self.center.lease_ready():
                 break
             await asyncio.sleep(.05)
-        for mode in ('idle', 'active', 'off', 'idle'):
+        for mode, speed in [('plus', 10), ('plus', 20), ('minus', 10), ('minus', 0), ('plus', 10), ('off', 0), ('plus', 10)]:
+            expected = {'mode': 'running' if speed else 'off', 'speed': speed}
             await ws.send_json({'type': 'brush', 'mode': mode})
             for _ in range(10):
                 await asyncio.sleep(.02)
                 sample = self.center.bridge.telemetry.snapshot()['topics']['brushes']['data']
-                if sample == {'mode': mode}:
+                if sample == expected:
                     break
-            self.assertEqual(sample, {'mode': mode})
+            self.assertEqual(sample, expected)
         await ws.send_json({'type': 'release'})
         await ws.receive_json()
         self.assertEqual(self.center.bridge.telemetry.snapshot()['topics']['brushes']['data'],
-                         {'mode': 'off'})
+                         {'mode': 'off', 'speed': 0})
 
     async def test_motion_watchdog_and_estop_latch(self):
         ws = await self.control_socket()

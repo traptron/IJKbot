@@ -735,7 +735,7 @@ class ControlCenterServer(ControlServices):
                         mode = data.get('mode')
                         if mode == 'off':
                             self.bridge.brush('off')
-                        elif (mode in ('idle', 'active') and self.teleop_client is ws
+                        elif (mode in ('plus', 'minus') and self.teleop_client is ws
                               and self.active_profile == 'teleop' and not self.estopped
                               and not self.control_broken and self.lease_ready()
                               and time.monotonic() - self.control_seen < .35):
