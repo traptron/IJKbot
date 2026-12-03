@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#071322" />
+    <meta name="description" content="Панель наблюдения за четырьмя арматурами ледяного вызова" />
+    <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
+    <title>Ледяной вызов · Мониторинг арматур</title>
+    <link rel="stylesheet" href="./styles.css" />
+    <script defer src="./app.js"></script>
+  </head>
+  <body>
+    <div class="page-shell">
+      <header class="topbar">
+        <div class="brand"><span class="brand-mark" aria-hidden="true">✳</span><span>ЛЕДЯНОЙ <strong>ВЫЗОВ</strong></span></div>
+        <div class="topbar-right"><span class="topbar-caption">СИСТЕМА ВИЗУАЛЬНОГО КОНТРОЛЯ</span><span class="live-pill"><span class="live-dot"></span><span id="source-label">Демо</span></span></div>
+      </header>
+
+      <main>
+        <section class="intro" aria-labelledby="page-title">
+          <div>
+            <div class="eyebrow"><span class="eyebrow-line"></span> ПОСТ НАБЛЮДЕНИЯ / 04 АРМАТУРЫ</div>
+            <h1 id="page-title">Ледяной вызов<span class="title-flake" aria-hidden="true">✳</span></h1>
+            <p class="intro-copy">Результаты распознавания меток, манометров и животных на площадке.</p>
+          </div>
+          <div class="intro-actions">
+            <div class="timestamp"><span>ПОСЛЕДНЕЕ ОБНОВЛЕНИЕ</span><strong id="updated-at">—</strong></div>
+            <button type="button" class="icon-button" id="refresh-button" aria-label="Обновить данные" title="Обновить данные">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 1-2.6-5.8"/><path d="M20 4v5h-5"/></svg>
+            </button>
+          </div>
+        </section>
+
+        <section class="overview" aria-label="Общая сводка">
+          <div class="overview-item"><div class="overview-icon snow">✳</div><div><span>Всего арматур</span><strong>04</strong></div></div>
+          <div class="overview-item"><div class="overview-icon marker">▣</div><div><span>Метки считаны</span><strong id="marker-count">—</strong></div></div>
+          <div class="overview-item"><div class="overview-icon gauge">◉</div><div><span>Манометры</span><strong id="gauge-count">—</strong></div></div>
+          <div class="overview-item"><div class="overview-icon paw">♞</div><div><span>Животные</span><strong id="animal-count">—</strong></div></div>
+        </section>
+
+        <div class="section-heading"><div><span class="section-kicker">РЕЗУЛЬТАТЫ РАСПОЗНАВАНИЯ</span><h2>Арматуры <span>01 — 04</span></h2></div><div class="section-note"><span class="legend-dot"></span><span id="update-mode">Примеры с фотографий</span></div></div>
+        <p id="status-message" class="status-message" role="status" hidden></p>
+        <section id="armatures" class="card-grid" aria-label="Результаты четырёх арматур"></section>
+
+        <section class="connection" aria-labelledby="connection-title">
+          <div><span class="section-kicker">ИСТОЧНИК ДАННЫХ</span><h2 id="connection-title">Подключение распознавания</h2><p>Панель принимает результаты вашей модели YOLO и детектора ArUco через HTTP API.</p></div>
+          <form id="connection-form" class="connection-form"><label for="endpoint">Адрес API</label><div class="endpoint-row"><input id="endpoint" type="text" inputmode="url" autocomplete="url" spellcheck="false" placeholder="/api/results" value="/api/results" /><button type="submit">Подключить</button></div><div class="connection-bottom"><span id="connection-hint">Сейчас показаны примеры с предоставленных фотографий.</span><button id="demo-button" type="button">Показать примеры</button></div></form>
+        </section>
+      </main>
+      <footer><span>ЛЕДЯНОЙ ВЫЗОВ <span class="footer-separator">/</span> МОНИТОРИНГ</span><span>ARUCO · YOLO · 4 КАНАЛА</span></footer>
+    </div>
+    <dialog id="photo-dialog" aria-label="Исходный кадр"><button id="dialog-close" class="dialog-close" aria-label="Закрыть">×</button><img id="dialog-image" alt="Исходный кадр арматуры" /><p id="dialog-caption"></p></dialog>
+  </body>
+</html>
