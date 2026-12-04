@@ -24,25 +24,29 @@ SECTORS = {'gauge_red': 'red', 'gauge_middle': 'middle', 'gauge_green': 'green'}
 ANIMALS = {'wolf': 'wolf', 'reindeer': 'deer'}
 
 
-def best_by_label(detections):
-    best = {}
-    for detection in detections:
-        if detection.label not in best or detection.confidence > best[detection.label].confidence:
-            best[detection.label] = detection
-    return best
-
-
 def evidence(frame, detections, markers, station):
-    """Produce a dashboard result from one compressed camera frame."""
+    """Produce a dashboard result and compressed evidence from one camera frame."""
     height, width = frame.shape[:2]
-    best = best_by_label(detections)
-    letter = max((best[key] for key in LETTERS if key in best),
-                 key=lambda item: item.confidence, default=None)
-    gauge = max((best[key] for key in SECTORS if key in best),
-                key=lambda item: item.confidence, default=None)
-    animal = max((best[key] for key in ANIMALS if key in best),
-                 key=lambda item: item.confidence, default=None)
-    marker = min(markers, key=lambda item: sum(x for x, _ in item.corners) / 4) if markers else None
+    marker = min(markers, key=lambda item: sum((x - width / 2) ** 2 +
+                                                  (y - height / 2) ** 2
+                                                  for x, y in item.corners) / 4) if markers else None
+    center = (sum(x for x, _ in marker.corners) / 4,
+              sum(y for _, y in marker.corners) / 4) if marker else None
+
+    def choose(labels, near_marker=False):
+        candidates = [item for item in detections if item.label in labels]
+        if not candidates:
+            return None
+        if near_marker and center:
+            return min(candidates, key=lambda item: (
+                ((sum(item.bbox_xyxy[::2]) / 2 - center[0]) ** 2 +
+                 (sum(item.bbox_xyxy[1::2]) / 2 - center[1]) ** 2) /
+                max(width, height) ** 2 - .15 * item.confidence))
+        return max(candidates, key=lambda item: item.confidence)
+
+    letter = choose(LETTERS, near_marker=True)
+    gauge = choose(SECTORS, near_marker=True)
+    animal = choose(ANIMALS)
     scaled = cv2.resize(frame, (round(width * min(1., 640 / width)),
                                 round(height * min(1., 640 / width))))
     ok, jpeg = cv2.imencode('.jpg', scaled, [cv2.IMWRITE_JPEG_QUALITY, 75])
