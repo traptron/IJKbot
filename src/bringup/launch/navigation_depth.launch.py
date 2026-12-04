@@ -125,6 +125,7 @@ def setup(context, temporary):
                                         launch_arguments=arguments.items())
     actions = [
         include(bringup / 'launch/robot.launch.py',
+                enable_brushes='true' if arg('ice_mission') == 'true' and arg('mock_hardware') == 'false' else 'false',
                 enable_camera='false', enable_lidar=arg('enable_lidar'),
                 mock_hardware=arg('mock_hardware'), max_linear_velocity=str(speed_limit),
                 lidar_serial_port=arg('lidar_serial_port'), lidar_serial_baudrate=arg('lidar_serial_baudrate'),
@@ -150,13 +151,17 @@ def setup(context, temporary):
             parameters=[{'reference': str(reference), 'use_sim_time': ParameterValue(
                 LaunchConfiguration('use_sim_time'), value_type=bool)}],
         ))
+    if arg('ice_mission') == 'true':
+        actions.append(Node(package='vision', executable='aruco_reader_node', output='screen',
+                            parameters=[{'image_topic': '/camera/preview/image_raw/compressed'}]))
+        actions.append(Node(package='brain', executable='ice_executor', output='screen'))
     return actions
 
 
 def generate_launch_description():
     temporary = tempfile.TemporaryDirectory(prefix='ijk-depth-nav-')
     defaults = {
-        'map': '', 'use_amcl': 'true', 'mock_hardware': 'false',
+        'ice_mission': 'false', 'map': '', 'use_amcl': 'true', 'mock_hardware': 'false',
         'enable_lidar': 'true', 'replay': 'false', 'use_sim_time': 'false',
         'sensor_mounts_file': '', 'color_profile': '1920x1080x15', 'ramp_profile': '',
         'max_linear_velocity': str(MAX_LINEAR_VELOCITY),

@@ -28,6 +28,7 @@ setup(
             'zxing_qr_reader_node = vision.zxing_qr_node:main',
             'victim_yolo_node = vision.victim_yolo_node:main',
             'navigation_camera = vision.navigation_camera:main',
+            'aruco_reader_node = vision.aruco_reader_node:main',
             'rpi_camera_node = vision.rpi_camera_node:main',
             'city_sign_node = vision.city_sign_node:main',
         ],

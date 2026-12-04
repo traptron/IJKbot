@@ -195,10 +195,14 @@ class Evacuation:
         gx, gy = int(grid_size[0]), int(grid_size[1])
         blocked = {tuple(c) for c in self.map.get('blocked_cells', [])} | set(getattr(sm, 'blocked_cells', set()))
         tx, ty = target_obs.position[0], target_obs.position[1]
+        local_search = bool(getattr(sm.command_interpretation, 'local_object_id', None))
+        object_cell = (math.floor(tx / cell_size), math.floor(ty / cell_size))
         candidates = []
         for cx in range(gx):
             for cy in range(gy):
                 if (cx, cy) in blocked:
+                    continue
+                if local_search and max(abs(cx-object_cell[0]), abs(cy-object_cell[1])) != 1:
                     continue
                 px = (cx + 0.5) * cell_size
                 py = (cy + 0.5) * cell_size
@@ -279,7 +283,7 @@ class Evacuation:
                 self.landmark_confirmed = True
                 self.last_stage = 'OBJECT_FOUND'
                 sm._log('VISION', f'Целевой объект {required_object_id} подтверждён в ({obs.position[0]:.2f}, {obs.position[1]:.2f})')
-                pending = self.pending_victim
+                pending = None if local_object_id else self.pending_victim
                 self.pending_victim = None
                 if (pending is not None
                         and 0.0 <= now - pending.stamp <= PENDING_VICTIM_MAX_AGE_SEC
@@ -297,10 +301,13 @@ class Evacuation:
             return
 
         if not self.landmark_confirmed:
-            self.pending_victim = obs
+            if not local_object_id:
+                self.pending_victim = obs
             return
 
         if self.target_object is not None:
+            if local_object_id and obs.stamp <= self.target_object.stamp:
+                return
             if math.hypot(obs.position[0] - self.target_object.position[0],
                           obs.position[1] - self.target_object.position[1]) > VICTIM_SEARCH_RADIUS_M:
                 return
@@ -545,7 +552,8 @@ class Evacuation:
                 sm._cancel_nav_goal()
                 sm.spin_step, sm.spin_phase, sm.spin_timer = 0, 'ROTATE', 0.
                 sm.scan_center_yaw = sm._landmark_bearing()
-                self.last_stage = 'LANDMARK_REACHED'
+                self.last_stage = ('SEARCH_NEAR_OBJECT' if self.target_object else 'SEARCH_LOCAL_OBJECT'
+                                   if getattr(sm.command_interpretation, 'local_object_id', None) else 'LANDMARK_REACHED')
                 sm._publish_zero_velocity()
         elif state == 'SEARCHING_VICTIM':
             if sm.victim_found:

@@ -154,6 +154,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_nav = subparsers.add_parser("navigate", help="Автономная навигация Nav2 по сохраненной карте")
     p_nav.add_argument("--3d", dest="terrain_3d", action="store_true",
                        help="Nav2 с живыми 3D-препятствиями D435 (автоматически при RealSense)")
+    p_nav.add_argument("--ice", action="store_true", help="Автомат ледяного вызова на карте ice")
     p_nav.add_argument("--surveyed-ramp", action="store_true",
                        help="Включить экспериментальный профиль пандуса выбранной карты")
     p_nav.add_argument("--map", type=str, help="Имя или путь к карте .yaml")
@@ -268,7 +269,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     terrain_session=getattr(args, "terrain_session", None),
                     sensor_mounts_file=getattr(args, "sensor_mounts_file", ""))
     elif command == "navigate":
-        run_navigate(runner, config, terrain_3d=getattr(args, "terrain_3d", False),
+        run_navigate(runner, config, ice=getattr(args, "ice", False), terrain_3d=getattr(args, "terrain_3d", False),
                      map_name=getattr(args, "map", None), use_amcl=getattr(args, "use_amcl", False),
                      mock=args.mock, record=args.record, bag_name=args.bag_name,
                      rviz=not getattr(args, "no_rviz", False), surveyed_ramp=getattr(args, "surveyed_ramp", False))

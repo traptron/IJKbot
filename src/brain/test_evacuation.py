@@ -90,7 +90,7 @@ def found(sm, position=(2.1, .5, .1)):
     obj_label = getattr(interp, 'local_object_id', None) or getattr(interp, 'target_landmark_id', None) or 'blue_building'
     sm.evacuation.observe(observation(sm, label=obj_label, position=position), 100.)
     sm.state = MissionState.SEARCHING_VICTIM
-    sm.evacuation.observe(observation(sm, label='victim', position=position), 100.)
+    sm.evacuation.observe(observation(sm, label='victim', position=position, stamp=100.1), 100.1)
 
 
 def at_victim(sm):
@@ -120,17 +120,19 @@ def test_qr_before_figure_does_not_complete_search(sm):
     assert sm.victim_found and sm.state == MissionState.SEARCHING_VICTIM
 
 
-def test_victim_before_object_does_not_confirm_and_pending_victim_works(sm):
+def test_dynamic_object_requires_subsequent_victim_frame(sm):
     sm.state = MissionState.SEARCHING_VICTIM
     sm.command_interpretation.local_object_id = 'tanker_truck'
     sm.evacuation.observe(observation(sm, label='victim', position=(2.1, .5, .1), stamp=100.), 100.)
     assert not sm.victim_found
     assert not sm.evacuation.landmark_confirmed
-    assert sm.evacuation.pending_victim is not None
+    assert sm.evacuation.pending_victim is None
 
-    # Observing the required movable object confirms both the object and the fresh nearby pending_victim.
+    # A new frame near the confirmed object is required.
     sm.evacuation.observe(observation(sm, label='tanker_truck', position=(2.3, .5, .1), stamp=100.2), 100.2)
     assert sm.evacuation.landmark_confirmed
+    assert not sm.victim_found
+    sm.evacuation.observe(observation(sm, label='victim', position=(2.1, .5, .1), stamp=100.3), 100.3)
     assert sm.victim_found
     assert sm.evacuation.last_stage == 'VICTIM_FOUND'
     with pytest.raises(ValueError):

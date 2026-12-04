@@ -943,6 +943,9 @@ class MissionStateMachine:
         if (getattr(self.ros_node, 'bridge_reference', None) and self.current_waypoint
                 and self.current_waypoint.cell == (4, 4)):
             return self.current_waypoint.yaw
+        obj = self.evacuation.target_object
+        if obj and getattr(self.command_interpretation, 'local_object_id', None):
+            return math.atan2(obj.position[1] - self.robot_y, obj.position[0] - self.robot_x)
         arena = getattr(self.llm_client, 'arena', None) or load_arena()
         target = self.command_interpretation.target_landmark_id if self.command_interpretation else ''
         cells = arena.get('objects', {}).get(target, {}).get('cells', [])
@@ -2140,6 +2143,9 @@ def build_judge_dashboard(sm: MissionStateMachine):
         with ui.card().classes("w-full"):
             ui.label('Подтверждения попытки')
             attempt_summary = ui.label('Подготовка')
+            object_caption = ui.label('Динамический ориентир — ожидание')
+            object_evidence = ui.image().classes('max-w-sm')
+            ui.label('Пострадавший')
             victim_evidence = ui.image().classes('max-w-sm')
 
         # 0. ПАНЕЛЬ УПРАВЛЕНИЯ БОРТОВЫМ СТЕКОМ (system.launch.py)
@@ -2763,9 +2769,10 @@ def build_judge_dashboard(sm: MissionStateMachine):
     # ------------------------------------------------------------------------
     last_rendered_log_count = 0
     last_victim_image = None
+    last_object = None
 
     def update_dashboard():
-        nonlocal last_rendered_log_count, last_victim_image
+        nonlocal last_rendered_log_count, last_victim_image, last_object
 
         evidence = sm.evacuation.protocol()
         attempt_summary.text = (
@@ -2773,6 +2780,15 @@ def build_judge_dashboard(sm: MissionStateMachine):
             f"стоянка {evidence['standing_seconds']:.1f} с · "
             f"этап {evidence['last_stage']} · итог {evidence['outcome'] or 'выполняется'}"
         )
+        local_id = getattr(sm.command_interpretation, 'local_object_id', None)
+        obj = sm.evacuation.target_object if local_id else None
+        name = target_details(local_id).get('name_ru', local_id) if local_id else '—'
+        object_caption.text = (f'{name} · подтверждён · {obj.confidence:.0%} · '
+                               f'map ({obj.position[0]:.2f}, {obj.position[1]:.2f})'
+                               if obj else f'Динамический ориентир: {name} · ожидание')
+        if obj is not last_object:
+            object_evidence.set_source('data:image/jpeg;base64,' + obj.image_jpeg_b64 if obj else '')
+            last_object = obj
         if sm.evacuation.victim is None and last_victim_image is not None:
             last_victim_image = None
             victim_evidence.set_source('')

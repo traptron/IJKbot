@@ -76,7 +76,12 @@ def run_navigate(
     rviz: bool = True,
     terrain_3d: bool = False,
     surveyed_ramp: bool = False,
+    ice: bool = False,
 ) -> None:
+    if ice:
+        if surveyed_ramp or map_name not in (None, 'ice', 'ice.yaml'):
+            raise ValueError('Миссия ice требует карту ice без профиля пандуса')
+        map_name, use_amcl, terrain_3d = 'ice.yaml', True, True
     prof = config.profiles.get("navigate")
     speed_limit = prof.max_linear_velocity if prof else 0.25
     color_profile_arg = config.color_profile_arg("navigate")
@@ -135,6 +140,8 @@ def run_navigate(
             f"lidar_serial_baudrate:={config.hardware.lidar_baudrate}",
             f"motors_serial_port:={config.hardware.motors_port}",
         ]
+        if ice:
+            command.append("ice_mission:=true")
         if mounts:
             command.append(f"sensor_mounts_file:={mounts}")
         if ramp_profile is not None:
