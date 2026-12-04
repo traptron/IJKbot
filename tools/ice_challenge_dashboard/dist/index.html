@@ -43,6 +43,12 @@
         <p id="status-message" class="status-message" role="status" hidden></p>
         <section id="armatures" class="card-grid" aria-label="Результаты четырёх арматур"></section>
 
+        <section class="diagnostics" aria-labelledby="diagnostics-title">
+          <div class="diagnostics-heading"><div><span class="section-kicker">ДИАГНОСТИКА</span><h2 id="diagnostics-title">Журнал загрузки</h2></div><span id="log-count">0 событий</span></div>
+          <p>Если кадр или фрагмент не открылся, здесь появятся номер арматуры, тип изображения и адрес файла.</p>
+          <ol id="log-list" class="log-list" aria-live="polite"><li class="log-empty">Ошибок загрузки пока нет.</li></ol>
+        </section>
+
         <section class="connection" aria-labelledby="connection-title">
           <div><span class="section-kicker">ИСТОЧНИК ДАННЫХ</span><h2 id="connection-title">Подключение распознавания</h2><p>Панель принимает результаты вашей модели YOLO и детектора ArUco через HTTP API.</p></div>
           <form id="connection-form" class="connection-form"><label for="endpoint">Адрес API</label><div class="endpoint-row"><input id="endpoint" type="text" inputmode="url" autocomplete="url" spellcheck="false" placeholder="/api/results" value="/api/results" /><button type="submit">Подключить</button></div><div class="connection-bottom"><span id="connection-hint">Сейчас показаны примеры с предоставленных фотографий.</span><button id="demo-button" type="button">Показать примеры</button></div></form>

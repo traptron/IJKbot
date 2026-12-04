@@ -19,6 +19,8 @@ const statusMessage = $("#status-message");
 const sourceLabel = $("#source-label");
 const connectionHint = $("#connection-hint");
 const endpointInput = $("#endpoint");
+const logList = $("#log-list");
+const logs = [];
 let liveEndpoint = null;
 let timer = null;
 let lastData = SAMPLE;
@@ -61,6 +63,37 @@ function showStatus(message) {
   statusMessage.textContent = message || "";
 }
 
+function displayUrl(value) {
+  try {
+    const url = new URL(value, location.href);
+    return `${url.host}${url.pathname}`;
+  } catch { return "неизвестный адрес"; }
+}
+
+function recordLog(level, message, key = message) {
+  const now = new Date();
+  const existing = logs.find((entry) => entry.key === key);
+  if (existing) {
+    existing.time = now;
+    existing.count += 1;
+    logs.splice(logs.indexOf(existing), 1);
+    logs.unshift(existing);
+  } else {
+    logs.unshift({ level, message, key, time: now, count: 1 });
+    if (level === "error") console.error(message);
+    else if (level === "warning") console.warn(message);
+    else console.info(message);
+  }
+  logs.length = Math.min(logs.length, 80);
+  logList.replaceChildren(...logs.map((entry) => {
+    const row = make("li", `log-entry ${entry.level}`);
+    row.append(make("time", "", entry.time.toLocaleTimeString("ru-RU")), make("span", "", entry.message));
+    if (entry.count > 1) row.append(make("small", "", `×${entry.count}`));
+    return row;
+  }));
+  $("#log-count").textContent = `${logs.length} ${logs.length === 1 ? "событие" : "событий"}`;
+}
+
 function readableTime(dateValue) {
   if (!dateValue) return "Демонстрационные данные";
   const date = new Date(dateValue);
@@ -95,18 +128,25 @@ function bboxFrom(value) {
   return x >= 0 && y >= 0 && w > 0 && h > 0 && x + w <= 1.01 && y + h <= 1.01 ? [x, y, w, h] : null;
 }
 
-function renderCrop(container, frameUrl, cropData) {
+function renderCrop(container, frameUrl, cropData, slot, label, expected) {
   const directUrl = safeUrl(cropData?.url || cropData?.imageUrl);
   if (directUrl) {
     const img = make("img");
     img.src = directUrl;
     img.alt = "Распознанный фрагмент";
-    img.onerror = () => { container.replaceChildren(make("span", "crop-placeholder", "—")); };
+    img.onerror = () => {
+      container.replaceChildren(make("span", "crop-placeholder", "—"));
+      recordLog("error", `Арматура ${slot}: не загрузился фрагмент «${label}» (${displayUrl(directUrl)}).`, `crop:${slot}:${label}:${directUrl}`);
+    };
     container.append(img);
     return;
   }
   const bbox = bboxFrom(cropData);
-  if (!frameUrl || !bbox) { container.append(make("span", "crop-placeholder", "—")); return; }
+  if (!frameUrl || !bbox) {
+    container.append(make("span", "crop-placeholder", "—"));
+    if (expected) recordLog("warning", `Арматура ${slot}: результат «${label}» есть, но изображение фрагмента не передано.`, `missing:${slot}:${label}`);
+    return;
+  }
   const img = new Image();
   img.onload = () => {
     const [x, y, w, h] = bbox;
@@ -115,10 +155,18 @@ function renderCrop(container, frameUrl, cropData) {
     canvas.height = Math.max(1, Math.round(img.naturalHeight * h));
     canvas.setAttribute("role", "img");
     canvas.setAttribute("aria-label", "Фрагмент исходного кадра");
-    canvas.getContext("2d").drawImage(img, img.naturalWidth * x, img.naturalHeight * y, img.naturalWidth * w, img.naturalHeight * h, 0, 0, canvas.width, canvas.height);
-    container.replaceChildren(canvas);
+    try {
+      canvas.getContext("2d").drawImage(img, img.naturalWidth * x, img.naturalHeight * y, img.naturalWidth * w, img.naturalHeight * h, 0, 0, canvas.width, canvas.height);
+      container.replaceChildren(canvas);
+    } catch (error) {
+      container.replaceChildren(make("span", "crop-placeholder", "—"));
+      recordLog("error", `Арматура ${slot}: ошибка вывода фрагмента «${label}» (${error.message}).`, `draw:${slot}:${label}`);
+    }
   };
-  img.onerror = () => container.replaceChildren(make("span", "crop-placeholder", "—"));
+  img.onerror = () => {
+    container.replaceChildren(make("span", "crop-placeholder", "—"));
+    recordLog("error", `Арматура ${slot}: не загрузился исходный кадр для фрагмента «${label}» (${displayUrl(frameUrl)}).`, `source:${slot}:${label}:${frameUrl}`);
+  };
   img.src = frameUrl;
 }
 
@@ -127,7 +175,7 @@ function resultTile(label, value, options = {}) {
   const head = make("div", "result-head");
   head.append(make("span", "", label), make("span", "mini-icon", options.icon || ""));
   const crop = make("div", "crop");
-  renderCrop(crop, options.frameUrl, options.crop);
+  renderCrop(crop, options.frameUrl, options.crop, options.slot, label, Boolean(value));
   const foot = make("div", "result-foot");
   const display = make("strong", value ? (options.sector ? `sector-value ${options.sector}` : "") : "muted-value", value || "Не найдено");
   foot.append(display);
@@ -144,12 +192,22 @@ function card(item) {
   const name = make("div");
   name.append(make("h3", "", `Арматура ${String(item.slot).padStart(2, "0")}`), make("div", "card-subtitle", item.arucoId != null ? `ArUco ID ${item.arucoId}` : "Метка не считана"));
   title.append(name);
-  top.append(title, make("span", `card-state${item.frameUrl ? "" : " waiting"}`, item.frameUrl ? "Кадр получен" : "Ожидание"));
+  const state = make("span", `card-state${item.frameUrl ? "" : " waiting"}`, item.frameUrl ? "Кадр получен" : "Ожидание");
+  top.append(title, state);
   const scene = make(item.frameUrl ? "button" : "div", `scene${item.frameUrl ? "" : " scene-empty"}`);
   if (item.frameUrl) {
     scene.type = "button";
     scene.setAttribute("aria-label", `Открыть кадр арматуры ${item.slot}`);
-    const img = make("img"); img.src = item.frameUrl; img.alt = `Исходный кадр арматуры ${item.slot}`;
+    const img = make("img"); img.alt = `Исходный кадр арматуры ${item.slot}`;
+    img.onerror = () => {
+      scene.disabled = true;
+      scene.classList.add("scene-empty");
+      scene.replaceChildren(make("span", "empty-flake", "!"), make("span", "", "Не удалось загрузить кадр"));
+      state.classList.add("waiting");
+      state.textContent = "Ошибка кадра";
+      recordLog("error", `Арматура ${item.slot}: не загрузился исходный кадр (${displayUrl(item.frameUrl)}).`, `frame:${item.slot}:${item.frameUrl}`);
+    };
+    img.src = item.frameUrl;
     scene.append(img);
     const caption = make("span", "scene-label");
     caption.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8" cy="9" r="1.5"/><path d="m4 18 5-5 3 3 3-4 5 6"/></svg>';
@@ -161,10 +219,10 @@ function card(item) {
   }
   const results = make("div", "results");
   results.append(
-    resultTile("ArUco", item.arucoId != null ? `№ ${item.arucoId}` : null, { icon: "▣", frameUrl: item.frameUrl, crop: item.crops.aruco }),
-    resultTile("Манометр", item.gauge?.sector ? sectorName(item.gauge.sector) : null, { icon: "◉", frameUrl: item.frameUrl, crop: item.gauge?.crop || item.crops.gauge, sector: item.gauge?.sector }),
-    resultTile("Буква", item.letter, { icon: "А", frameUrl: item.frameUrl, crop: item.crops.letter }),
-    resultTile("Животное", animalName(item.animal?.type), { icon: "♞", frameUrl: item.frameUrl, crop: item.animal?.crop || item.crops.animal, confidence: item.animal?.confidence })
+    resultTile("ArUco", item.arucoId != null ? `№ ${item.arucoId}` : null, { slot: item.slot, icon: "▣", frameUrl: item.frameUrl, crop: item.crops.aruco }),
+    resultTile("Манометр", item.gauge?.sector ? sectorName(item.gauge.sector) : null, { slot: item.slot, icon: "◉", frameUrl: item.frameUrl, crop: item.gauge?.crop || item.crops.gauge, sector: item.gauge?.sector }),
+    resultTile("Буква", item.letter, { slot: item.slot, icon: "А", frameUrl: item.frameUrl, crop: item.crops.letter }),
+    resultTile("Животное", animalName(item.animal?.type), { slot: item.slot, icon: "♞", frameUrl: item.frameUrl, crop: item.animal?.crop || item.crops.animal, confidence: item.animal?.confidence })
   );
   card.append(top, scene, results);
   return card;
@@ -192,7 +250,10 @@ async function refresh() {
     const response = await fetch(liveEndpoint, { cache: "no-store" });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const payload = await response.json();
-    render(normalize(payload), payload.updatedAt || new Date().toISOString());
+    const data = normalize(payload);
+    render(data, payload.updatedAt || new Date().toISOString());
+    const frameCount = data.filter((item) => item.frameUrl).length;
+    recordLog("info", `API ответил: получено ${frameCount} из 4 кадров.`, `api:frames:${frameCount}`);
     sourceLabel.textContent = "В эфире";
     $("#update-mode").textContent = "Обновление каждые 3 сек.";
     connectionHint.textContent = `Подключено: ${liveEndpoint}`;
@@ -202,6 +263,7 @@ async function refresh() {
     $("#update-mode").textContent = "Повторное подключение каждые 3 сек.";
     connectionHint.textContent = `Не удалось получить данные: ${error.message}`;
     showStatus(`Нет связи с API (${error.message}). Показаны последние полученные данные.`);
+    recordLog("error", `Ошибка API ${displayUrl(liveEndpoint)}: ${error.message}.`, `api:error:${liveEndpoint}:${error.message}`);
   }
 }
 
@@ -228,6 +290,9 @@ $("#demo-button").addEventListener("click", () => {
   render(SAMPLE, null);
 });
 $("#dialog-close").addEventListener("click", () => $("#photo-dialog").close());
+$("#dialog-image").addEventListener("error", () => {
+  recordLog("error", `Не удалось открыть увеличенный кадр (${displayUrl($("#dialog-image").src)}).`, `dialog:${$("#dialog-image").src}`);
+});
 $("#photo-dialog").addEventListener("click", (event) => { if (event.target === $("#photo-dialog")) event.target.close(); });
 
 render(SAMPLE, null);

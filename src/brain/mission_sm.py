@@ -695,7 +695,7 @@ class MissionStateMachine:
             return interp
 
     def publish_nav2_goal(self) -> bool:
-        """Передача текущей цели nav2_goal в ROS 2 стек Nav2 (/goal_pose)."""
+        """Повторная отправка текущей цели через Nav2 NavigateToPose."""
         with self.lock:
             if not self.current_waypoint:
                 self._log("WARN", "Целевая путевая точка еще не определена. Сначала выполните анализ задания LLM.")
@@ -706,12 +706,13 @@ class MissionStateMachine:
             if self.state not in (MissionState.NAVIGATING_TO_LANDMARK, MissionState.APPROACHING_VICTIM, MissionState.RETURNING_HOME):
                 self._log("WARN", "Движение разрешается отдельным сигналом старта")
                 return False
-            self._publish_goal_pose(self.current_waypoint)
+            if self._publish_goal_pose(self.current_waypoint) is False:
+                return False
             yaw_deg = int(math.degrees(self.current_waypoint.yaw)) % 360
             total_wp = len(self.waypoints_queue) if self.waypoints_queue else 1
             self._log(
                 "NAV",
-                f"Цель nav2_goal [{self.current_waypoint_idx + 1}/{total_wp}] передана в Nav2 (/goal_pose): "
+                f"Цель nav2_goal [{self.current_waypoint_idx + 1}/{total_wp}] отправлена в Nav2 (/navigate_to_pose): "
                 f"X={self.current_waypoint.x:.2f}м, Y={self.current_waypoint.y:.2f}м, Yaw={yaw_deg}°"
             )
             return True
@@ -724,14 +725,14 @@ class MissionStateMachine:
             return False
         return True
 
-    def start_mission(self) -> None:
+    def start_mission(self) -> bool:
         """Старт выполнения миссии по кнопке судей/оператора."""
         with self.lock:
             if not self._navigation_odometry_ready():
-                return
+                return False
             if self.state != MissionState.READY_TO_START or not self.command_interpretation:
                 self._log("WARN", "Старт доступен после интерпретации задания")
-                return
+                return False
             if not self.mock_mode:
                 arena = self.llm_client.arena
                 from brain.semantic_map import validate_snapshot
@@ -739,11 +740,11 @@ class MissionStateMachine:
                     validate_snapshot(arena)
                 except (ValueError, OSError, KeyError) as error:
                     self._log('ERROR', str(error))
-                    return
+                    return False
                 if (arena.get('training_state') != 'MAP_READY' or not arena.get('version') or
                         self.command_interpretation.source != 'llm'):
                     self._log("ERROR", "Нужны проверенная карта и ответ локальной LLM")
-                    return
+                    return False
             self.evacuation.begin()
 
             self.mission_start_time = time.time()
@@ -764,7 +765,13 @@ class MissionStateMachine:
 
             # Публикация цели Nav2 в ROS 2
             if self.current_waypoint:
-                self._publish_goal_pose(self.current_waypoint)
+                if self._publish_goal_pose(self.current_waypoint) is False:
+                    self.state = MissionState.READY_TO_START
+                    self.mission_start_time = None
+                    self.mission_end_time = None
+                    self._log("ERROR", "Миссия не запущена: цель не доставлена в Nav2")
+                    return False
+            return True
 
     def _cancel_nav_goal(self) -> None:
         """Явная отмена активной цели Nav2 при смене состояний миссии."""
@@ -1088,12 +1095,17 @@ class MissionStateMachine:
     # ------------------------------------------------------------------------
     # ROS 2 интеграция (публикация команд и целей)
     # ------------------------------------------------------------------------
-    def _publish_goal_pose(self, wp: Waypoint) -> None:
+    def _publish_goal_pose(self, wp: Waypoint) -> bool:
         if self.ros_node and ROS2_AVAILABLE:
             try:
-                self.ros_node.send_nav_goal(wp.x, wp.y, wp.yaw)
+                return self.ros_node.send_nav_goal(wp.x, wp.y, wp.yaw) is not False
             except Exception as e:
-                self._log("WARN", f"Ошибка отправки цели в Nav2: {e}")
+                self._log("ERROR", f"Ошибка отправки цели в Nav2: {e}")
+                return False
+        if self.mock_mode:
+            return True
+        self._log("ERROR", "ROS 2 узел миссии не запущен: цель Nav2 не отправлена")
+        return False
 
     def _publish_zero_velocity(self) -> None:
         if self.ros_node and ROS2_AVAILABLE:
@@ -1171,6 +1183,7 @@ class MissionROSNode:
         self.cmd_vel_emergency_pub: Optional[Any] = None
         self.goal_pub: Optional[Any] = None
         self.nav_action_client: Optional[Any] = None
+        self.navigation: Optional[Any] = None
         self.current_goal_handle: Optional[Any] = None
         self.goal_status: Optional[Any] = None
         self.tf_buffer: Optional[Any] = None
@@ -1189,8 +1202,11 @@ class MissionROSNode:
                     rclpy.init()
                 self.node = Node("mission_state_machine")
 
-                from brain.mission_navigation import MissionNavigation
-                self.navigation = MissionNavigation(self)
+                try:
+                    from brain.mission_navigation import MissionNavigation
+                    self.navigation = MissionNavigation(self)
+                except ImportError as error:
+                    self.sm._log('ERROR', f'Планировщик Nav2 недоступен: {error}')
                 self.node.create_subscription(RosString, '/vision/observations', self._observation_callback, 10)
                 self.node.create_subscription(RosString, '/terrain/status', self._terrain_status_callback, 10)
                 self.protocol_pub = self.node.create_publisher(RosString, '/mission/protocol', 10)
@@ -1259,10 +1275,16 @@ class MissionROSNode:
             self.sm._log('WARN', f'Наблюдение отклонено: {error}')
 
     def plan_cells(self, attempt_id: str) -> None:
-        self.navigation.plan_cells(attempt_id)
+        if self.navigation is not None:
+            self.navigation.plan_cells(attempt_id)
+        else:
+            self.sm._log('ERROR', 'Планировщик Nav2 не запущен: пути поиска недоступны')
 
     def plan_home(self, attempt_id: str) -> None:
-        self.navigation.plan_home(attempt_id)
+        if self.navigation is not None:
+            self.navigation.plan_home(attempt_id)
+        else:
+            self.sm._log('ERROR', 'Планировщик Nav2 не запущен: путь домой недоступен')
 
     def has_fresh_odometry(self, max_age: float = 0.5) -> bool:
         """Проверить, что колёсная одометрия поступает в реальном времени."""
@@ -1453,12 +1475,12 @@ class MissionROSNode:
             msg.angular.z = 0.0
             self.cmd_vel_emergency_pub.publish(msg)
 
-    def send_nav_goal(self, x: float, y: float, yaw: float) -> None:
-        """Отправка цели в Nav2 через ActionClient NavigateToPose или fallback в топик /goal_pose."""
+    def send_nav_goal(self, x: float, y: float, yaw: float) -> bool:
+        """Отправка цели в Nav2 через NavigateToPose; в mock режиме доступен /goal_pose."""
         check = getattr(self, "has_fresh_odometry", None)
         if not self.sm.mock_mode and callable(check) and not check():
             self.sm._log("ERROR", "Нет свежей одометрии /odom: цель Nav2 не отправлена")
-            return
+            return False
         with self.sm.lock:
             self.cancel_nav_goal()
             self.goal_status = None
@@ -1493,6 +1515,8 @@ class MissionROSNode:
                 try:
                     future = self.nav_action_client.send_goal_async(goal_msg)
                     future.add_done_callback(lambda f, s=seq: self._goal_response_callback(f, s))
+                    self.sm._log('NAV', 'Цель отправлена в /navigate_to_pose; ожидание подтверждения Nav2')
+                    return True
                 except Exception as e:
                     self._nav_goal_pending = False
                     self.sm._log("WARN", f"Ошибка отправки цели в ActionClient NavigateToPose: {e}")
@@ -1501,7 +1525,7 @@ class MissionROSNode:
             if not use_action and not self.sm.mock_mode:
                 self.goal_status = GoalStatus.STATUS_ABORTED
                 self.sm._log('ERROR', 'Nav2 ActionServer недоступен; цель отклонена')
-                return
+                return False
             if not use_action and self.goal_pub and self.node:
                 msg = PoseStamped()
                 msg.header.frame_id = "map"
@@ -1512,6 +1536,8 @@ class MissionROSNode:
                 msg.pose.orientation.z = math.sin(yaw / 2.0)
                 msg.pose.orientation.w = math.cos(yaw / 2.0)
                 self.goal_pub.publish(msg)
+                return True
+            return False
 
     def _goal_response_callback(self, future: Any, seq: Optional[int] = None) -> None:
         with self.sm.lock:
@@ -1800,8 +1826,10 @@ def build_judge_dashboard(sm: MissionStateMachine):
                             except Exception as ex:
                                 ui.notify(f"Ошибка LLM анализа: {ex}", type="negative")
                                 return
-                        sm.start_mission()
-                        ui.notify("МИССИЯ ЗАПУЩЕНА! Цель передана в Nav2, робот следует к ячейке поиска.", type="positive")
+                        if sm.start_mission():
+                            ui.notify("Миссия запущена. Цель отправлена в Nav2; ожидаем подтверждение.", type="positive")
+                        else:
+                            ui.notify("Миссия не запущена. Причина указана в протоколе.", type="negative")
 
                     ui.button("2. СТАРТ МИССИИ", on_click=handle_start, icon="play_arrow").classes(
                         "bg-emerald-600 hover:bg-emerald-500 font-black px-7 text-base shadow-lg tracking-wide"
@@ -1812,11 +1840,11 @@ def build_judge_dashboard(sm: MissionStateMachine):
                         if sm.command_interpretation and sm.current_waypoint:
                             if sm.publish_nav2_goal():
                                 ui.notify(
-                                    f"Цель nav2_goal передана в Nav2 (/goal_pose): X={sm.current_waypoint.x:.2f}м, Y={sm.current_waypoint.y:.2f}м",
+                                    f"Цель nav2_goal отправлена в Nav2 (/navigate_to_pose): X={sm.current_waypoint.x:.2f}м, Y={sm.current_waypoint.y:.2f}м",
                                     type="positive"
                                 )
                             else:
-                                ui.notify("Ошибка публикации цели в топик /goal_pose", type="negative")
+                                ui.notify("Цель не отправлена. Причина указана в протоколе.", type="negative")
                         else:
                             ui.notify("Целевая точка nav2_goal еще не определена. Нажмите «1. Распознать (LLM)»!", type="warning")
 
@@ -1873,8 +1901,10 @@ def build_judge_dashboard(sm: MissionStateMachine):
                             ui.notify(f"2/3 {msg}", type="info")
 
                         # Шаг 3: Старт миссии
-                        sm.start_mission()
-                        ui.notify("3/3 МИССИЯ ЗАПУЩЕНА! Робот следует к цели.", type="positive")
+                        if sm.start_mission():
+                            ui.notify("3/3 Миссия запущена. Ожидаем подтверждение цели от Nav2.", type="positive")
+                        else:
+                            ui.notify("3/3 Миссия не запущена. Причина указана в протоколе.", type="negative")
 
                     ui.button(
                         "ВСЁ В 1 КЛИК",
