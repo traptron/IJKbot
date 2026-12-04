@@ -1,5 +1,6 @@
 """Web control center HTTP and motion safety checks without robot hardware."""
 import asyncio
+from io import BytesIO
 import unittest
 import sys
 import tempfile
@@ -55,6 +56,72 @@ class WebControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.get('/static/app.js')).status, 200)
         self.assertEqual((await self.client.post('/api/estop', headers={'Origin': 'http://other.example'})).status, 403)
 
+    async def test_yolo_preview_stream_in_existing_ui(self):
+        response = await self.client.get('/api/yolo/preview')
+        self.assertFalse((await response.json())['ready'])
+        self.assertEqual((await self.client.get('/static/yolo-preview.js')).status, 200)
+        page = await (await self.client.get('/')).text()
+        self.assertIn('id="yolo-stage"', page)
+        frame = BytesIO()
+        Image.new('RGB', (32, 16)).save(frame, format='JPEG')
+        self.center.bridge.camera_frame = lambda: (1.0, frame.getvalue())
+        self.center.bridge.yolo_snapshot = lambda: {
+            'ready': True, 'model_path': '/home/orin/model.onnx', 'names': ['victim'],
+            'detections': [{'class_id': 0, 'label': 'victim', 'confidence': .9, 'box': [.25, .25, .75, .75]}],
+            'inference_ms': 8,
+        }
+        response = await self.client.get('/api/yolo/preview')
+        self.assertEqual((await response.json())['inference_host'], 'orin')
+        ws = await self.client.ws_connect('/ws/yolo/preview')
+        result = await asyncio.wait_for(ws.receive_json(), 2)
+        self.assertEqual(result['detections'][0]['label'], 'victim')
+        self.assertTrue(result['jpeg'].startswith('/9j/'))
+        await ws.close()
+        response = await self.client.post('/api/yolo/preview', json={'model_path': '/home/orin/model.onnx'})
+        self.assertEqual(response.status, 503)
+
+    async def test_camera_capture_controls_and_mock_guard(self):
+        response = await self.client.get('/api/camera/recording')
+        self.assertEqual((await response.json())['available'], False)
+        self.assertEqual((await self.client.post('/api/camera/recording/start')).status, 409)
+        actions = []
+        self.center.mock = False
+        self.center.robot_ip = '127.0.0.1'
+        self.center.camera_capture.action = lambda action: (
+            actions.append(action) or {'recording': action == 'start', 'file': '/home/orin/ijkbot-datasets/test.mp4'}
+        )
+        try:
+            self.assertTrue((await (await self.client.get('/api/camera/recording')).json())['available'])
+            for action in ('start', 'photo', 'stop'):
+                response = await self.client.post('/api/camera/recording/' + action)
+                self.assertEqual(response.status, 200)
+            self.assertEqual(actions, ['status', 'start', 'photo', 'stop'])
+        finally:
+            self.center.mock = True
+
+    async def test_brush_modes_require_teleop_and_stop_on_release(self):
+        ws = await self.control_socket()
+        await ws.send_json({'type': 'brush', 'mode': 'plus'})
+        self.assertEqual((await ws.receive_json())['type'], 'error')
+        self.center.active_profile = 'teleop'
+        for _ in range(30):
+            if self.center.lease_ready():
+                break
+            await asyncio.sleep(.05)
+        for mode, speed in [('plus', 10), ('plus', 20), ('minus', 10), ('minus', 0), ('plus', 10), ('off', 0), ('plus', 10)]:
+            expected = {'mode': 'running' if speed else 'off', 'speed': speed, 'target': speed, 'ramping': False}
+            await ws.send_json({'type': 'brush', 'mode': mode})
+            for _ in range(10):
+                await asyncio.sleep(.02)
+                sample = self.center.bridge.telemetry.snapshot()['topics']['brushes']['data']
+                if sample == expected:
+                    break
+            self.assertEqual(sample, expected)
+        await ws.send_json({'type': 'release'})
+        await ws.receive_json()
+        self.assertEqual(self.center.bridge.telemetry.snapshot()['topics']['brushes']['data'],
+                         {'mode': 'off', 'speed': 0, 'target': 0, 'ramping': False})
+
     async def test_motion_watchdog_and_estop_latch(self):
         ws = await self.control_socket()
         await ws.send_json({'type': 'twist', 'v': 9, 'w': -9})
@@ -92,7 +159,7 @@ class WebControlTests(unittest.IsolatedAsyncioTestCase):
         await first.receive_json()
         await first.send_json({'type': 'claim'})
         self.assertEqual((await first.receive_json())['type'], 'claimed')
-        self.center.control_seen -= 1
+        self.center.control_seen -= 2
         for _ in range(20):
             if self.center.control_id is None:
                 break
@@ -107,6 +174,34 @@ class WebControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.center.lease_ready())
         await first.close()
         await replacement.close()
+
+    async def test_browser_jitter_keeps_session_but_stops_stale_motion(self):
+        ws = await self.control_socket()
+        for task in self.heartbeat_tasks:
+            task.cancel()
+        await asyncio.gather(*self.heartbeat_tasks, return_exceptions=True)
+        self.center.control_seen -= .7
+        self.center.moving = True
+        self.center.last_command = 0
+        await asyncio.sleep(.2)
+        self.assertIsNotNone(self.center.control_id)
+        self.assertTrue(self.center.lease_ready())
+        self.assertFalse(self.center.moving)
+        self.assertEqual(self.published[-1], (0, 0, False))
+        await ws.close()
+
+    async def test_guard_status_jitter_and_token_validation(self):
+        from unittest.mock import patch
+        await self.control_socket()
+        token = self.center.lease_token
+        sample = {'age_s': .8, 'data': {'state': 'armed', 'token': token}}
+        with patch.object(self.center.bridge.telemetry, 'snapshot', return_value={'topics': {'guard': sample}}):
+            self.assertTrue(self.center.lease_ready())
+            sample['age_s'] = 1.6
+            self.assertFalse(self.center.lease_ready())
+            sample['age_s'] = .8
+            sample['data']['token'] = 'another-session'
+            self.assertFalse(self.center.lease_ready())
 
     async def test_profile_lifecycle_and_log_stream(self):
         self.center.command = lambda parts: [sys.executable, '-u', '-c',
@@ -210,6 +305,36 @@ class WebControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('Нет /map', job['error'])
         self.assertEqual(self.center.active_profile, 'mapping')
         self.assertEqual(list(self.center.maps.directory.iterdir()), [])
+
+    async def test_3d_mapping_save_publishes_the_color_preview_with_the_map(self):
+        self.center.mock = False
+        self.center.active_profile = 'mapping'
+        self.center.active_options = {'terrain_3d': True}
+
+        async def save_command(args, _failure):
+            if 'map_saver_cli' in args:
+                self.make_map(Path(args[args.index('-f')+1]))
+            else:
+                self.assertIn('saved_cloud_preview.py', args)
+                Path(args[-1]).with_suffix('.preview.npz').write_bytes(b'preview')
+
+        self.center.run_map_command = save_command
+        job = await self.finish_job(await self.client.post('/api/maps/save', json={'name':'cloud'}))
+        self.assertEqual(job['state'], 'succeeded')
+        self.assertEqual((self.center.maps.directory / 'cloud.preview.npz').read_bytes(), b'preview')
+
+    async def test_mapping_save_budget_includes_grid_and_3d_capture(self):
+        self.assertGreaterEqual(self.center.save_timeout, 60)
+        self.center.mock = False
+        self.center.active_profile = 'mapping'
+        self.center.active_options = {'terrain_3d': True}
+        calls = []
+        async def command(args, _failure):
+            calls.append(args)
+        self.center.run_map_command = command
+        await self.center.run_map_saver(Path('/tmp/test-map'))
+        capture = calls[-1]
+        self.assertEqual(capture[capture.index('--timeout') + 1], '30')
 
     async def test_save_then_stop(self):
         self.center.active_profile = 'mapping'

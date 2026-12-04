@@ -1,5 +1,6 @@
 """Local web control center for the existing ijk CLI."""
 import asyncio
+import base64
 from collections import deque
 import contextlib
 import json
@@ -7,6 +8,8 @@ import math
 import os
 from pathlib import Path
 import signal
+import shlex
+import subprocess
 import sys
 import time
 import webbrowser
@@ -22,8 +25,12 @@ from tools.ijk.env import configure_cyclonedds, build_shell_command, build_base_
 from tools.ijk.web.maps import MapCatalog
 from tools.ijk.runner import Runner
 from tools.ijk.web.ros_bridge import Bridge
-from tools.ijk.web.services import ControlServices
+from tools.ijk.web.services import ControlServices, BROWSER_HEARTBEAT_TIMEOUT_S
 from tools.ijk.web.navigation import Navigation
+from tools.ijk.web.camera_capture import CameraCapture
+from tools.ijk.web.bridges import BridgeRecording
+from tools.ijk.web.yolo_orin import OrinYoloPreview
+from tools.ijk.web.target_approach import TargetApproach
 
 ROOT = Path(__file__).resolve().parents[3]
 STATIC = Path(__file__).parent / 'static'
@@ -41,13 +48,16 @@ class ControlCenterServer(ControlServices):
         self.process_state = 'idle'
         self.last_error = None
         self.maps = MapCatalog(ROOT / 'src/nav2/maps')
+        self.camera_capture = CameraCapture(config, robot_ip)
+        self.yolo_orin = OrinYoloPreview(config, robot_ip)
+        self.yolo_clients = set()
         self.jobs = {}
         self.maintenance_job = None
         self.process_job = None
         self.switching_mode = False
         self.save_task = None
         self.save_proc = None
-        self.save_timeout = 30
+        self.save_timeout = 90
         self.log_history = deque(maxlen=300)
         self.log_clients = set()
         self.teleop_client = None
@@ -57,10 +67,18 @@ class ControlCenterServer(ControlServices):
         self.lock = asyncio.Lock()
         self.emergency_lock = asyncio.Lock()
         self.init_services()
+        self.target_approach = TargetApproach(self)
+        self.bridge_recording = BridgeRecording(self)
         self.control_clients = set()
         self.app = web.Application(middlewares=[self.origin_guard])
         self.app.add_routes([
             web.get('/', self.index), web.static('/static/', STATIC),
+            web.get('/api/targets/approach', self.target_approach.status),
+            web.post('/api/targets/approach', self.target_approach.start),
+            web.post('/api/targets/cancel', self.target_approach.cancel),
+            web.post('/api/bridges/start', self.bridge_recording.start),
+            web.post('/api/bridges/finish', self.bridge_recording.finish),
+            web.get('/api/bridges/recording', self.bridge_recording.get),
             web.post('/api/mode', self.set_mode),
             web.get('/api/maintenance', self.maintenance_status), web.get('/api/status', self.status), web.post('/api/profile/start', self.start),
             web.post('/api/profile/stop', self.stop), web.post('/api/estop', self.estop),
@@ -71,6 +89,13 @@ class ControlCenterServer(ControlServices):
             web.get('/api/maps/{map_id}/preview', self.map_preview),
             web.post('/api/maps/save', self.save_map),
             web.get('/api/jobs/{job_id}', self.get_job),
+            web.get('/api/camera/recording', self.camera_recording_status),
+            web.get('/api/ups', self.ups_status),
+            web.post('/api/camera/recording/{action:start|stop|photo}', self.camera_recording_action),
+            web.get('/api/yolo/preview', self.yolo_preview_status),
+            web.post('/api/yolo/preview', self.yolo_preview_configure),
+            web.post('/api/yolo/preview/stop', self.yolo_preview_stop),
+            web.get('/ws/yolo/preview', self.yolo_preview_stream),
         ])
         self.app.add_routes(self.extra_routes)
         self.app.on_startup.append(self.on_startup)
@@ -92,12 +117,13 @@ class ControlCenterServer(ControlServices):
         self.control_task = asyncio.create_task(self.control_tick())
 
     async def on_shutdown(self, app):
-        for ws in list(self.log_clients | self.telemetry_clients | self.control_clients):
+        for ws in list(self.log_clients | self.telemetry_clients | self.control_clients | self.yolo_clients):
             await ws.close(code=1001, message=b"Server shutdown")
 
     async def on_cleanup(self, app):
         self.estopped = True
         self.bridge.publish(emergency=True)
+        await self.target_approach.close()
         self.bridge.publish()
         self.bridge.lease('stop', self.lease_token or '', self.lease_seq)
         await self.navigation.close()
@@ -151,6 +177,126 @@ class ControlCenterServer(ControlServices):
             'active_options': self.active_options, 'last_error': self.last_error,
             'map_job': next((job for job in reversed(list(self.jobs.values())) if job.get('type','map_save')=='map_save'), None)})
 
+    async def camera_recording_status(self, request):
+        if self.local or not self.robot_ip:
+            return web.json_response({'available': False, 'recording': False, 'file': None})
+        try:
+            return web.json_response({'available': True,
+                                      **await asyncio.to_thread(self.camera_capture.action, 'status')})
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+            raise web.HTTPServiceUnavailable(text=str(exc)) from exc
+
+    async def ups_status(self, request):
+        if self.mock or self.local or not self.robot_ip:
+            return web.json_response({'available': False})
+        script = (
+            'import json, sys, time; '
+            'sys.path.insert(0, "UPS_Power_Module_C"); '
+            'from ina219 import INA219; '
+            'sensor = INA219(addr=0x41); time.sleep(0.3); '
+            'voltage = sensor.getBusVoltage_V(); '
+            'current = sensor.getCurrent_mA() / 1000; '
+            'print(json.dumps({"voltage": voltage, "current": current, '
+            '"power": sensor.getPower_W(), '
+            '"percentage": max(0, min(100, (voltage - 9) / 3.6 * 100))}))'
+        )
+        try:
+            result = await asyncio.to_thread(
+                subprocess.run,
+                ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=3',
+                 f'{self.config.network.default_user}@{self.robot_ip}', 'python3', '-c',
+                 shlex.quote(script)],
+                capture_output=True, text=True, timeout=5, check=True,
+            )
+            data = json.loads(result.stdout)
+            return web.json_response({'available': True, **data})
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return web.json_response({'available': False})
+
+    async def camera_recording_action(self, request):
+        if self.local or not self.robot_ip:
+            raise web.HTTPConflict(text='Запись доступна только на подключённом роботе')
+        action = request.match_info['action']
+        try:
+            data = await request.json() if action == 'start' and request.can_read_body else {}
+            if action == 'start' and 'dataset' in data:
+                result = await asyncio.to_thread(self.camera_capture.action, action, data['dataset'])
+            else:
+                result = await asyncio.to_thread(self.camera_capture.action, action)
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+            raise web.HTTPServiceUnavailable(text=str(exc)) from exc
+        await self.log(f'Камера: {action}; файл на Orin: {result.get("file", "—")}')
+        return web.json_response(result)
+
+    async def yolo_preview_status(self, request):
+        frame = self.bridge.camera_frame()
+        status = self.bridge.yolo_snapshot() or {}
+        ready = bool(frame and status.get('ready'))
+        running = await asyncio.to_thread(self.yolo_orin.running)
+        return web.json_response({'ready': ready, 'running': running,
+                                  'model_path': status.get('model_path', self.yolo_orin.model_path),
+                                  'objects_model_path': status.get('objects_model_path', self.yolo_orin.objects_model_path),
+                                  'names': status.get('names', ['victim']), 'error': status.get('error'),
+                                  'robot_camera': frame is not None, 'inference_host': 'orin'})
+
+    async def yolo_preview_configure(self, request):
+        data = await self.json_body(request)
+        model_path = data.get('model_path')
+        if not isinstance(model_path, str):
+            raise web.HTTPBadRequest(text='Укажите путь к модели на Orin')
+        objects_model_path = data.get('objects_model_path')
+        if objects_model_path is not None and not isinstance(objects_model_path, str):
+            raise web.HTTPBadRequest(text='Укажите путь к модели объектов на Orin')
+        try:
+            result = await asyncio.to_thread(self.yolo_orin.start, model_path, objects_model_path)
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+            raise web.HTTPServiceUnavailable(text=str(exc)) from exc
+        await self.log(f'YOLO предпросмотр: запущен на Orin с моделями {result["model_path"]}, '
+                       f'{result["objects_model_path"] or "без объектов"}')
+        return web.json_response(result)
+
+    async def yolo_preview_stream(self, request):
+        if request.query:
+            raise web.HTTPBadRequest(text='Параметры инференса задаются на Orin')
+        ws = web.WebSocketResponse(heartbeat=20, max_msg_size=2_100_000)
+        await ws.prepare(request)
+        self.yolo_clients.add(ws)
+        self.bridge.camera_view(True)
+        try:
+            previous_stamp = None
+            while not ws.closed:
+                frame = self.bridge.camera_frame()
+                if frame and frame[0] != previous_stamp:
+                    previous_stamp, jpeg = frame
+                    status = self.bridge.yolo_snapshot() or {}
+                    await ws.send_json({'type': 'result', 'jpeg': base64.b64encode(jpeg).decode('ascii'),
+                                        'detections': status.get('detections'),
+                                        'qr': status.get('qr'),
+                                        'names': status.get('names'),
+                                        'inference_ms': status.get('inference_ms', 0),
+                                        'ready': status.get('ready', False), 'error': status.get('error')})
+                try:
+                    incoming = await ws.receive(timeout=.15)
+                    if incoming.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR):
+                        break
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            self.bridge.camera_view(False)
+            self.yolo_clients.discard(ws)
+            await ws.close()
+        return ws
+
+    async def yolo_preview_stop(self, request):
+        try:
+            result = await asyncio.to_thread(self.yolo_orin.stop)
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+            raise web.HTTPServiceUnavailable(text=str(exc)) from exc
+        await self.log('YOLO предпросмотр остановлен на Orin')
+        return web.json_response(result)
+
     def command(self, parts):
         cmd = [sys.executable, '-u', str(ROOT / 'tools/ijk/cli.py')]
         if self.mock: cmd.append('--mock')
@@ -198,6 +344,8 @@ class ControlCenterServer(ControlServices):
 
     async def run_process(self, name, parts, job=None):
         async with self.lock:
+            if self.target_approach.busy():
+                raise web.HTTPConflict(text='Сначала отмените тест подъезда YOLO')
             if job is None and self.maintenance_job and self.maintenance_job['state']=='running':
                 raise web.HTTPConflict(text='Дождитесь операции обслуживания')
             if self.navigation.busy() or self.navigation.cancel_uncertain:
@@ -337,6 +485,7 @@ class ControlCenterServer(ControlServices):
 
     async def stop(self, request):
         self.bridge.publish(emergency=True)
+        await self.target_approach.close()
         await self.navigation.interrupt('cancelled', 'Профиль остановлен')
         if self.save_task and not self.save_task.done():
             raise web.HTTPConflict(text='Дождитесь сохранения карты или используйте E-STOP')
@@ -353,6 +502,7 @@ class ControlCenterServer(ControlServices):
         self.moving = False
         self.bridge.publish()
         self.bridge.publish(emergency=True)
+        await self.target_approach.close()
         async with self.emergency_lock:
             self.bridge.lease('stop', self.lease_token or '', self.lease_seq)
             await self.navigation.interrupt('cancelled','E-STOP')
@@ -411,6 +561,7 @@ class ControlCenterServer(ControlServices):
         try:
             self.maintenance_line(job,'Поиск робота: проверка SSH и адресов локальной сети')
             self.robot_ip = await asyncio.to_thread(discover_robot, self.config, verbose=False, progress=progress)
+            self.yolo_orin.robot_ip = self.robot_ip
             if self.robot_ip and not self.mock:
                 self.bridge.publish()
                 self.moving = False
@@ -494,10 +645,19 @@ class ControlCenterServer(ControlServices):
     async def run_map_saver(self, target):
         if self.mock:
             raise RuntimeError('В mock-режиме /map не публикуется. Для сохранения нужен активный SLAM.')
-        command, _ = build_shell_command([
+        await self.run_map_command([
             'ros2', 'run', 'nav2_map_server', 'map_saver_cli', '-t', '/map',
             '-f', str(target), '--fmt', 'pgm', '--occ', '0.65', '--free', '0.15',
-            '--ros-args', '-p', 'save_map_timeout:=25.0'], repo_dir=ROOT)
+            '--ros-args', '-p', 'save_map_timeout:=25.0',
+        ], 'Не удалось получить /map или сохранить карту. Подробности в журнале.')
+        if self.active_profile == 'mapping' and self.active_options.get('terrain_3d'):
+            await self.run_map_command([
+                'ros2', 'run', 'terrain', 'saved_cloud_preview.py', 'capture',
+                '--timeout', '30', str(target.with_suffix('.yaml')),
+            ], 'Не удалось сохранить 3D-слой RTAB-Map. Подробности в журнале.')
+
+    async def run_map_command(self, args, failure):
+        command, _ = build_shell_command(args, repo_dir=ROOT)
         self.save_proc = await asyncio.create_subprocess_exec(*command, cwd=ROOT,
             env=build_base_environment(self.config.network.domain_id, self.config.network.rmw, self.robot_ip),
             stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
@@ -509,7 +669,7 @@ class ControlCenterServer(ControlServices):
         reader = asyncio.create_task(output())
         try:
             if await proc.wait() != 0:
-                raise RuntimeError('Не удалось получить /map или сохранить карту. Подробности в журнале.')
+                raise RuntimeError(failure)
         finally:
             if proc.returncode is None:
                 with contextlib.suppress(ProcessLookupError): os.killpg(proc.pid, signal.SIGTERM)
@@ -536,11 +696,17 @@ class ControlCenterServer(ControlServices):
                 yaml_file.write_text(yaml.safe_dump(data), encoding='utf-8')
                 if self.estopped: raise asyncio.CancelledError()
                 # Exclusive hard links never overwrite an existing file. YAML is published last.
-                published_image = self.maps.directory / image.name
-                os.link(image, published_image)
-                try: os.link(yaml_file, self.maps.directory / yaml_file.name)
+                preview = yaml_file.with_suffix('.preview.npz')
+                parts = [image, preview, yaml_file] if preview.is_file() else [image, yaml_file]
+                published = []
+                try:
+                    for part in parts:
+                        destination = self.maps.directory / part.name
+                        os.link(part, destination)
+                        published.append(destination)
                 except BaseException:
-                    published_image.unlink()
+                    for destination in published:
+                        destination.unlink()
                     raise
                 job['map_id'] = yaml_file.name
             if job['stop_after']:
@@ -555,7 +721,7 @@ class ControlCenterServer(ControlServices):
             job['state'], job['error'] = 'cancelled', 'Сохранение отменено'
         except Exception as exc:
             job['state'] = 'failed'
-            job['error'] = 'Тайм-аут сохранения (30 секунд)' if isinstance(exc, asyncio.TimeoutError) else str(exc)
+            job['error'] = f'Тайм-аут сохранения ({self.save_timeout:g} секунд)' if isinstance(exc, asyncio.TimeoutError) else str(exc)
             await self.log('Ошибка сохранения карты: ' + job['error'])
 
     async def cancel_save(self):
@@ -575,19 +741,36 @@ class ControlCenterServer(ControlServices):
                     data = json.loads(msg.data)
                     if data.get('type') == 'estop':
                         await self.emergency_stop()
+                    elif data.get('type') == 'relaxed':
+                        self.lease_relaxed = bool(data.get('enabled'))
+                        await self.log('Подтверждение управляющей сессии '+('отключено: джойстик всегда разблокирован' if self.lease_relaxed else 'включено'))
                     elif data.get('type') == 'claim':
                         try: await self.claim_control(ws)
                         except ValueError as exc: await ws.send_json({'type':'error','message':str(exc)})
                     elif data.get('type') == 'release':
                         await self.release_control(ws)
                         await ws.send_json({'type':'released'})
+                    elif data.get('type') == 'brush':
+                        mode = data.get('mode')
+                        if mode == 'off':
+                            self.bridge.brush('off')
+                        elif (mode in ('on', 'min', 'max', 'plus', 'minus') and self.teleop_client is ws
+                              and self.active_profile == 'teleop' and not self.estopped
+                              and not self.control_broken and self.lease_ready()
+                              and time.monotonic() - self.control_seen < .35):
+                            self.bridge.brush(mode)
+                        else:
+                            await ws.send_json({'type':'error','message':'Для щёток нужно управление Teleop'})
                     elif data.get('type') == 'heartbeat':
                         if self.teleop_client is ws:
                             self.control_seen = time.monotonic()
+                            if (self.active_profile == 'teleop' and not self.estopped
+                                    and not self.control_broken and self.lease_ready()):
+                                self.bridge.brush('keep')
                         else:
                             await ws.send_json({'type':'released'})
                     elif data.get('type') == 'twist' and not self.estopped:
-                        if self.teleop_client is not ws or time.monotonic()-self.control_seen>.35:
+                        if self.teleop_client is not ws or time.monotonic()-self.control_seen>BROWSER_HEARTBEAT_TIMEOUT_S:
                             await ws.send_json({'type':'error','message':'Возьмите управление и поддерживайте heartbeat'})
                             continue
                         v, w = float(data['v']), float(data['w'])

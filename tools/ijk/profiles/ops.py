@@ -46,8 +46,12 @@ def run_ops_chrony(runner: Runner, config: IjkConfig) -> None:
     subprocess.run(["chronyc", "sources", "-v"], check=False)
     if runner.robot_ip and not runner.local:
         user = config.network.default_user
-        print(f"\n[chrony] Статус на Raspberry Pi ({runner.robot_ip}):")
-        subprocess.run(["ssh", f"{user}@{runner.robot_ip}", "chronyc sources -v"], check=False)
+        print(f"\n[chrony] Статус на роботе ({runner.robot_ip}):")
+        command = (
+            "if command -v chronyc >/dev/null 2>&1; then chronyc sources -v; "
+            "else timedatectl timesync-status; fi"
+        )
+        subprocess.run(["ssh", f"{user}@{runner.robot_ip}", command], check=False)
 
 
 def run_ops_save_map(runner: Runner, map_name: str = "polygon_real") -> None:

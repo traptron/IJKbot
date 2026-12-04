@@ -1,0 +1,10 @@
+free_thresh: 0.196
+image: test3D.pgm
+mode: trinary
+negate: 0
+occupied_thresh: 0.65
+origin:
+- -5.613
+- -6.728
+- 0
+resolution: 0.05

@@ -14,8 +14,14 @@ OUTSIDE, CLEAR, UNKNOWN, BLOCKED = -1, 0, 50, 100
 def read_reference(path: Path) -> dict:
     data = json.loads(path.read_text(encoding='utf-8'))
     shape = tuple(data['shape'])
-    if (data['frame_id'] != 'map' or data['resolution'] != RESOLUTION
-            or shape != (200, 200)):
+    if data['frame_id'] != 'map' or data['resolution'] != RESOLUTION:
+        raise ValueError('Expected a 2 cm surface grid in the map frame')
+    if 'ramp' in data:
+        origin = data['origin']
+        if (len(shape) != 2 or any(type(n) is not int or not 1 <= n <= 200 for n in shape)
+                or len(origin) != 2 or not all(math.isfinite(v) for v in origin)):
+            raise ValueError('Invalid ramp surface grid')
+    elif shape != (200, 200):
         raise ValueError('Expected a 4 m square map in the arena frame')
     heights = np.asarray([np.nan if z is None else z for z in data['heights']],
                          dtype=np.float32).reshape(shape)
@@ -26,9 +32,9 @@ def read_reference(path: Path) -> dict:
             or not ((0 <= forbidden) & (forbidden < heights.size)).all()
             or np.isfinite(heights.flat[forbidden]).any()):
         raise ValueError('Mark bridge shoulders without overlapping its lane')
-    keepout = np.zeros(heights.size, dtype=bool)
-    keepout[forbidden] = True
-    data['keepout'] = keepout.reshape(shape)
+    keepout = np.zeros(shape, dtype=bool)
+    keepout.flat[forbidden] = True
+    data['keepout'] = keepout
     calibration = data['calibration']
     limits = {
         'residual_m': (.005, .03), 'max_pose_error_m': (.005, .06),
@@ -41,10 +47,103 @@ def read_reference(path: Path) -> dict:
         if not lo <= value <= hi:
             raise ValueError(f'{key} must be between {lo} and {hi}')
         calibration[key] = value
+    if 'crossings' in data:
+        crossings = data['crossings']
+        if (not 1 <= len(crossings) <= 2 or calibration['residual_m'] >= .03
+                or type(data.get('filter_lidar_surface', False)) is not bool):
+            raise ValueError('Provide one or two crossings and a tolerance below 30 mm')
+        barrier = surface_cell_mask(data, 'planner_barrier', heights)
+        surface_cell_mask(data, 'static_surface_cells', heights)
+        view = data['corner_view']
+        if (len(view) != 3 or not all(math.isfinite(value) for value in view)
+                or not all(3.2 <= value < 4 for value in view[:2])):
+            raise ValueError('Provide a reviewed viewing pose inside the corner cell')
+        identifiers = set()
+        for crossing in crossings:
+            identifier = crossing['id']
+            entry, exit_ = (np.asarray(crossing[key], dtype=float) for key in ('entry', 'exit'))
+            if (not isinstance(identifier, str) or not identifier or identifier in identifiers
+                    or any(p.shape != (2,) or not ((p >= 0) & (p < 4)).all() for p in (entry, exit_))
+                    or (entry >= 3.2).all() or not (exit_ >= 3.2).all()):
+                raise ValueError('Each crossing needs a unique ID and flat entry and exit in the corner')
+            identifiers.add(identifier)
+            length = float(np.linalg.norm(exit_-entry))
+            xy = np.floor(np.linspace(entry, exit_, math.ceil(length/RESOLUTION)+1)/RESOLUTION).astype(int)
+            axis_heights = heights[xy[:, 1], xy[:, 0]]
+            gate = barrier[xy[:, 1], xy[:, 0]]
+            clearance = .17 + calibration['footprint_margin_m'] + calibration['max_pose_error_m'] + RESOLUTION + .05
+            if (not np.isfinite(axis_heights).all() or not gate.any()
+                    or np.any(np.abs(axis_heights[[0, -1]]) > calibration['residual_m'])
+                    or length * min(np.flatnonzero(gate)[0], len(gate)-1-np.flatnonzero(gate)[-1])
+                    / (len(gate)-1) < clearance):
+                raise ValueError(f'{identifier}: survey the full axis and leave flat space at each end')
     data['heights'] = heights
     if len(data['start_pose']) != 3 or not all(math.isfinite(p) for p in data['start_pose']):
         raise ValueError('A surveyed start pose is required')
+    if 'crossings' in data:
+        surveyed = Surface(data)
+        closed = np.where(barrier | keepout, BLOCKED, CLEAR)
+        if not surveyed.permits(closed, tuple(view), 0., 0.):
+            raise ValueError('The corner viewing pose overlaps the bridge span or a keepout')
     return data
+
+
+def surface_cell_mask(reference, field, heights):
+    indices = np.asarray(reference.get(field, []))
+    mask = np.zeros(heights.shape, dtype=bool)
+    if indices.size:
+        if (indices.ndim != 1 or indices.dtype.kind not in 'iu'
+                or np.any(indices < 0) or np.any(indices >= heights.size)
+                or not np.isfinite(heights.flat[indices]).all()):
+            raise ValueError(f'{field} must select confirmed surface cells')
+        mask.flat[indices] = True
+    return mask
+
+
+def navigation_map(map_path, reference_path, output):
+    """Derive an occupancy map by removing only reviewed, fully covered marks."""
+    import cv2
+    import yaml
+
+    reference = read_reference(reference_path)
+    metadata = yaml.safe_load(map_path.read_text())
+    image_path = map_path.parent / metadata['image']
+    hasher = hashlib.sha256(map_path.read_bytes() + image_path.read_bytes())
+    portable = map_metadata_digest(metadata) == reference.get('occupancy_metadata_sha256')
+    portable = portable and digest(image_path) == reference.get('occupancy_image_sha256')
+    if hasher.hexdigest() != reference['occupancy_sha256'] and not portable:
+        raise ValueError('Bridge reference belongs to a different source map')
+    mask = surface_cell_mask(reference, 'static_surface_cells', reference['heights'])
+    if not mask.any():
+        return map_path
+    x0, y0, yaw = map(float, metadata['origin'])
+    resolution = float(metadata['resolution'])
+    if (metadata.get('mode', 'trinary') != 'trinary' or metadata['negate'] != 0
+            or yaw != 0 or not 0 < resolution <= .05):
+        raise ValueError('Surface corrections require a trinary, axis-aligned map at 5 cm or finer')
+    image = cv2.imread(str(image_path), cv2.IMREAD_GRAYSCALE)
+    if image is None:
+        raise ValueError('Could not read the approved occupancy image')
+    occupied = (1-image/255.) > float(metadata['occupied_thresh'])
+    for row, col in zip(*np.nonzero(occupied)):
+        x = x0 + col*resolution
+        y = y0 + (image.shape[0]-row-1)*resolution
+        left, bottom = np.floor(np.array([x, y])/RESOLUTION + 1e-8).astype(int)
+        right, top = np.ceil(np.array([x+resolution, y+resolution])/RESOLUTION - 1e-8).astype(int)
+        if (0 <= left < right <= mask.shape[1] and 0 <= bottom < top <= mask.shape[0]
+                and mask[bottom:top, left:right].all()):
+            image[row, col] = 254
+    output.mkdir(parents=True, exist_ok=True)
+    if not cv2.imwrite(str(output/'bridge-map.pgm'), image):
+        raise OSError('Could not save the derived bridge map')
+    path = output/'bridge-map.yaml'
+    path.write_text(yaml.safe_dump(dict(metadata, image='bridge-map.pgm')))
+    return path
+
+
+def map_metadata_digest(metadata):
+    portable = dict(metadata, image=Path(metadata['image']).name)
+    return hashlib.sha256(json.dumps(portable, sort_keys=True).encode()).hexdigest()
 
 
 def digest(path: Path) -> str:
@@ -70,6 +169,17 @@ def yaw_matrix(yaw: float) -> np.ndarray:
     return np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
 
 
+def at_reference_start(x: float, y: float, reference: dict) -> bool:
+    start_x, start_y, heading = reference['start_pose']
+    dx, dy = x - start_x, y - start_y
+    if not reference.get('ramp', False):
+        return math.hypot(dx, dy) <= .15
+    c, s = math.cos(heading), math.sin(heading)
+    # The ramp start is 50 cm before its foot. Keep the starting footprint
+    # on the floor, with room for modest placement error along the approach.
+    return abs(c*dx + s*dy) <= .20 and abs(-s*dx + c*dy) <= .12
+
+
 def project_depth(data, height, width, step, encoding, bigendian, k) -> np.ndarray:
     if step * height > len(data) or width <= 0 or height <= 0:
         raise ValueError('Invalid depth image dimensions')
@@ -93,11 +203,24 @@ class Surface:
     def __init__(self, reference: dict):
         self.heights = reference['heights']
         self.calibration = reference['calibration']
+        self.origin = np.asarray(reference.get('origin', (0., 0.)))
         self.mask = np.isfinite(self.heights)
         self.keepout = reference['keepout']
         self.last_clear = np.full(self.heights.shape, -np.inf)
         self.hazards = np.zeros(self.heights.shape, dtype=bool)
         self.confirmations = np.zeros(self.heights.shape, dtype=np.uint8)
+
+    def cells(self, points):
+        xy = np.floor((points[:, :2] - self.origin) / RESOLUTION).astype(int)
+        valid = ((xy >= 0) & (xy < self.heights.shape[::-1])).all(axis=1)
+        x, y = np.clip(xy, 0, np.array(self.heights.shape[::-1])-1).T
+        return x, y, valid & self.mask[y, x]
+
+    def confirmed_returns(self, points, grid, *, observed_since=-np.inf):
+        x, y, in_surface = self.cells(points)
+        return (in_surface & (grid[y, x] == CLEAR)
+                & (self.last_clear[y, x] >= observed_since)
+                & (np.abs(points[:, 2]-self.heights[y, x]) <= self.calibration['residual_m']))
 
     def reset(self):
         self.invalidate_clear()
@@ -110,9 +233,8 @@ class Surface:
     def observe(self, points: np.ndarray, now: float):
         size = self.heights.size
         points = points[np.isfinite(points).all(axis=1)]
-        xy = np.floor(points[:, :2] / RESOLUTION).astype(int)
-        inside = ((xy >= 0) & (xy < self.heights.shape[0])).all(axis=1)
-        x, y = xy[inside].T
+        x, y, inside = self.cells(points)
+        x, y = x[inside], y[inside]
         z = points[inside, 2]
         delta = z - self.heights[y, x]
         cell = y * self.heights.shape[1] + x
@@ -144,6 +266,8 @@ class Surface:
         margin = cfg['footprint_margin_m'] + cfg['max_pose_error_m']
         rear, front, half_width = .17 + margin, .11 + margin, .125 + margin
         x, y, yaw = pose
+        x -= self.origin[0]
+        y -= self.origin[1]
         delay = cfg['reaction_sec']
         linear_decel, angular_decel = cfg['braking_decel_m_s2'], cfg['angular_decel_rad_s2']
         duration = delay + max(abs(linear)/linear_decel, abs(angular)/angular_decel)
@@ -153,7 +277,8 @@ class Surface:
         reach = radius + abs(linear) * duration
         low_x, low_y = np.floor((np.array([x, y])-reach)/RESOLUTION).astype(int)
         high_x, high_y = np.ceil((np.array([x, y])+reach)/RESOLUTION).astype(int)
-        if not np.any(grid[max(0, low_y):high_y+1, max(0, low_x):high_x+1] >= UNKNOWN):
+        if not np.any(grid[max(0, low_y):max(0, high_y+1),
+                           max(0, low_x):max(0, high_x+1)] >= UNKNOWN):
             return True
         count = math.ceil(radius/RESOLUTION)
         offsets = np.arange(-count, count+1)

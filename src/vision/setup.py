@@ -14,7 +14,8 @@ setup(
             'launch/zxing_qr.launch.py', 'launch/victim_yolo.launch.py',
             'launch/aruco_reader.launch.py']),
         ('share/' + package_name + '/config', [
-            'config/qr_reader.yaml', 'config/zxing_qr.yaml', 'config/victim_yolo.yaml']),
+            'config/qr_reader.yaml', 'config/zxing_qr.yaml', 'config/victim_yolo.yaml',
+            'config/all_elements_yolo.yaml']),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
@@ -28,9 +29,11 @@ setup(
             'qr_reader_node = vision.qr_reader_node:main',
             'zxing_qr_reader_node = vision.zxing_qr_node:main',
             'victim_yolo_node = vision.victim_yolo_node:main',
+            'navigation_camera = vision.navigation_camera:main',
+            'aruco_reader_node = vision.aruco_reader_node:main',
+            'ice_detector_node = vision.ice_detector_node:main',
             'rpi_camera_node = vision.rpi_camera_node:main',
             'city_sign_node = vision.city_sign_node:main',
-            'aruco_reader_node = vision.aruco_reader_node:main',
         ],
     },
 )

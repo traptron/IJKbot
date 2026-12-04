@@ -13,6 +13,8 @@ install(PROGRAMS
   RENAME start_marker
 )
 
+install(PROGRAMS scripts/start_after_localization.py DESTINATION lib/${PROJECT_NAME})
+
 # Установка каталогов config, launch и maps в share/ijkbot_nav2
 install(DIRECTORY
   config

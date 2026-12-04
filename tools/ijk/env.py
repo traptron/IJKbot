@@ -70,6 +70,10 @@ def unicast_xml(src_ip: str, peer_ip: str) -> str:
         <General>
             {src_element}
             <AllowMulticast>false</AllowMulticast>
+            <!-- Keep ROS samples inside the routed HaLow link's 1500-byte MTU. -->
+            <MaxMessageSize>1400B</MaxMessageSize>
+            <MaxRexmitMessageSize>1400B</MaxRexmitMessageSize>
+            <FragmentSize>1280B</FragmentSize>
         </General>
         <Discovery>
             <ParticipantIndex>auto</ParticipantIndex>

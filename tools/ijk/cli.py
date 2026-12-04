@@ -147,12 +147,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_mapping.add_argument("--bridge-survey", action="store_true",
                            help="Снять независимую RGB-D карту для калибровки мостов")
     p_mapping.add_argument("--terrain-session", help="Новый каталог записи 3D-карты на роботе")
+    p_mapping.add_argument("--bridge-record", action="store_true", help="Записать датчики и сохранить съёмку моста на борту")
     p_mapping.add_argument("--sensor-mounts-file", default="", help="Путь к YAML креплений на роботе")
 
     # navigate
     p_nav = subparsers.add_parser("navigate", help="Автономная навигация Nav2 по сохраненной карте")
     p_nav.add_argument("--3d", dest="terrain_3d", action="store_true",
                        help="Nav2 с живыми 3D-препятствиями D435 (автоматически при RealSense)")
+    p_nav.add_argument("--ice", action="store_true", help="Автомат ледяного вызова на карте ice")
+    p_nav.add_argument("--ice-model", help="Абсолютный путь к весам YOLO v6 на Orin")
+    p_nav.add_argument("--surveyed-ramp", action="store_true",
+                       help="Включить экспериментальный профиль пандуса выбранной карты")
     p_nav.add_argument("--map", type=str, help="Имя или путь к карте .yaml")
     p_nav.add_argument("--use-amcl", action="store_true", help="Использовать AMCL вместо чистой одометрии")
 
@@ -261,10 +266,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                     record=args.record, bag_name=args.bag_name, rviz=not getattr(args, "no_rviz", False),
                     terrain_3d=getattr(args, "terrain_3d", False) or getattr(args, "bridge_survey", False),
                     bridge_survey=getattr(args, "bridge_survey", False),
+                    bridge_record=getattr(args, "bridge_record", False),
                     terrain_session=getattr(args, "terrain_session", None),
                     sensor_mounts_file=getattr(args, "sensor_mounts_file", ""))
     elif command == "navigate":
-        run_navigate(runner, config, terrain_3d=getattr(args, "terrain_3d", False), map_name=getattr(args, "map", None), use_amcl=getattr(args, "use_amcl", False), mock=args.mock, record=args.record, bag_name=args.bag_name, rviz=not getattr(args, "no_rviz", False))
+        run_navigate(runner, config, ice=getattr(args, "ice", False), ice_model=getattr(args, "ice_model", None),
+                     terrain_3d=getattr(args, "terrain_3d", False),
+                     map_name=getattr(args, "map", None), use_amcl=getattr(args, "use_amcl", False),
+                     mock=args.mock, record=args.record, bag_name=args.bag_name,
+                     rviz=not getattr(args, "no_rviz", False), surveyed_ramp=getattr(args, "surveyed_ramp", False))
     elif command in ("bench", "bench-motors", "bench-odom-calib"):
         target = getattr(args, "target", "motors") if command == "bench" else ("odom-calib" if command == "bench-odom-calib" else "motors")
         if target == "motors":

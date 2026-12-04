@@ -27,13 +27,14 @@ async function api(path,data={}) {
   return response.json();
 }
 async function get(path) { const response=await fetch(path); if (!response.ok) throw new Error(await response.text()); return response.json(); }
-let controlId=null, controlLeaseReady=false, manualDriveReason=null, pendingClaim=false;
+let relaxedLease=localStorage.getItem('ijk.relaxed')==='1', controlId=null, controlLeaseReady=false, manualDriveReason=null, pendingClaim=false;
 let state={}, catalog=[], requestBusy=false, saving=false, teleop, pointer=null, x=0,y=0, paused=false;
+let cameraState={available:false,recording:false}, cameraBusy=false;
 let watchedJob=null, handledJobs=new Set(settings.seenJob?[settings.seenJob]:[]);
 const wsUrl=path=>`${location.protocol==='https:'?'wss':'ws'}://${location.host}${path}`;
 function connectTeleop() {
   teleop=new WebSocket(wsUrl('/ws/teleop'));
-  teleop.onopen=()=>{updateControls();if(pendingClaim){pendingClaim=false;teleop.send(JSON.stringify({type:'claim'}));}};
+  teleop.onopen=()=>{teleop.send(JSON.stringify({type:'relaxed',enabled:relaxedLease}));updateControls();if(pendingClaim){pendingClaim=false;teleop.send(JSON.stringify({type:'claim'}));}};
   teleop.onmessage=event=>{
     const message=JSON.parse(event.data);
     if(message.type==='claimed'){controlId=message.control_id;notice();}
@@ -66,7 +67,7 @@ function driveBlockReason() {
   if(!state.mock&&state.local===false&&!state.robot_ip)return 'Робот не найден. Выполните поиск.';
   if(!controlId)return 'Нажмите «Взять управление», чтобы включить джойстик';
   if(manualDriveReason)return manualDriveReason;
-  if(!controlLeaseReady)return 'Ожидаем подтверждения управляющей сессии';
+  if(!controlLeaseReady&&!relaxedLease)return 'Ожидаем подтверждения управляющей сессии';
   if(!state.mock&&!state.ros_available)return 'ROS-мост недоступен';
   return '';
 }
@@ -92,6 +93,10 @@ $$('[data-drive]').forEach(button=>{
   for(const event of ['pointerup','pointercancel','lostpointercapture'])button.addEventListener(event,e=>{if(e.pointerId===pointer)release();});
 });
 $('#direction-stop').onclick=release;
+$$('[data-brush]').forEach(button=>button.onclick=()=>{
+  if(teleop?.readyState===WebSocket.OPEN)
+    teleop.send(JSON.stringify({type:'brush',mode:button.dataset.brush}));
+});
 window.addEventListener('blur',release);
 document.addEventListener('visibilitychange',()=>{if(document.hidden)release();});
 setInterval(()=>{if(pointer!==null)send();},50);
@@ -165,11 +170,17 @@ function updateControls() {
   const invalidMap=settings.profile==='navigate'&&!catalog.some(map=>map.id===settings.profiles.navigate.map&&map.valid);
   $('#start-profile').disabled=busy||active||!!state.estopped||invalidMap;
   $('#start-profile').textContent=requestBusy?'Выполняется…':`Запустить ${names[settings.profile]}`;
-  $('#stop-profile').disabled=busy||!active;$('#bench-stop').disabled=busy||!active;
+  $('#stop-profile').disabled=busy||!active;$('#bench-stop').disabled=busy||!active;$('#vision-stop').disabled=busy||!active;
   $$('[data-start]').forEach(b=>b.disabled=busy||active||!!state.estopped);
+  $('#brush-panel').hidden=state.active_profile!=='teleop';
+  $$('[data-brush]').forEach(button=>button.disabled=button.dataset.brush!=='off' &&
+    (!controlId || !controlLeaseReady || state.estopped));
   $('#mapping-save').hidden=state.active_profile!=='mapping';
   for(const selector of ['#quick-save','#save-map','#save-stop'])$(selector).disabled=busy||!!state.estopped;
   $('#discard-stop').disabled=busy;
+  $('#camera-video-start').disabled=cameraBusy||!cameraState.available||cameraState.recording;
+  $('#camera-video-stop').disabled=cameraBusy||!cameraState.available||!cameraState.recording;
+  $('#camera-photo').disabled=cameraBusy||!cameraState.available;
   $('#estop-alert').hidden=!state.estopped;
   const blocked=driveBlockReason();
   if(blocked&&pointer!==null)release();
@@ -177,6 +188,37 @@ function updateControls() {
   $$('[data-drive]').forEach(button=>button.disabled=!!blocked);
   $('#drive-status').textContent=blocked||(state.mock?'Симуляция: можно двигать стик, команды на оборудование не публикуются':state.active_profile==='mapping'?'Mapping работает. Можно рулить джойстиком и сохранять карту.':state.active_profile?'Отпустите стик для остановки.':'Для движения робота запустите Teleop или Mapping.');
 }
+function showCameraStatus(){
+  const label=$('#camera-recording-status');
+  if(!cameraState.available){label.textContent=cameraState.error||'Камера на Orin недоступна';updateControls();return;}
+  label.textContent=cameraState.recording?(cameraState.streaming?
+    `Идёт запись на Orin (${cameraState.files?.length||1} частей): ${cameraState.file}`:
+    `Запись запущена, но кадры D435 сейчас не поступают; ожидаем восстановления потока: ${cameraState.file}`):
+    cameraState.file?`Запись остановлена: ${cameraState.file}`:'Запись не запущена';
+  updateControls();
+}
+async function refreshCamera(){
+  if(cameraBusy)return;
+  try{cameraState=await get('/api/camera/recording');}
+  catch(e){cameraState={available:false,recording:false,error:e.message};}
+  showCameraStatus();
+}
+async function cameraAction(action){
+  if(cameraBusy)return;
+  cameraBusy=true;updateControls();
+  try{
+    cameraState={available:true,...await api('/api/camera/recording/'+action,
+      action==='start'?{dataset:$('#camera-dataset').value}:{})};
+    showCameraStatus();
+    notice(action==='photo'?`Фото сохранено на Orin: ${cameraState.file}`:
+      action==='start'?`Видеозапись начата: ${cameraState.file}`:`Видео сохранено на Orin: ${cameraState.file}`,'success');
+  }catch(e){notice(e.message);}
+  finally{cameraBusy=false;await refreshCamera();updateControls();}
+}
+$('#camera-video-start').onclick=()=>cameraAction('start');
+$('#camera-video-stop').onclick=()=>cameraAction('stop');
+$('#camera-photo').onclick=()=>cameraAction('photo');
+setInterval(refreshCamera,5000);
 function displayState() {
   $('#ip').textContent=`${state.robot_ip||'Не найден'} · ${state.ssh_online?'SSH доступен':'SSH недоступен'}`;
   $('#domain').textContent=`${state.ros_available?'Подключён':state.mock?'Mock':'Недоступен'} · ${state.domain_id??'—'}`;
@@ -239,7 +281,7 @@ function requestStop(){
   }else stopNow();
 }
 async function stopNow(){await act(async()=>{state.process_state='stopping';displayState();await api('/api/profile/stop');$('#mapping-stop').close();},'Останавливаем профиль…','Профиль остановлен');}
-$('#stop-profile').onclick=requestStop;$('#bench-stop').onclick=requestStop;
+$('#stop-profile').onclick=requestStop;$('#bench-stop').onclick=requestStop;$('#vision-stop').onclick=requestStop;
 $('#cancel-stop').onclick=()=>$('#mapping-stop').close();
 $('#discard-stop').onclick=stopNow;
 $('#save-stop').onclick=()=>saveMap($('#stop-map-name').value,true);
@@ -288,7 +330,7 @@ async function runMaintenance(action){
 $('#discover').onclick=()=>runMaintenance('discovery');
 $$('[data-op]').forEach(b=>b.onclick=()=>runMaintenance(b.dataset.op));
 $('#open-ops-logs').onclick=()=>document.querySelector('[data-tab="logs"]').click();
-const pageCopy={control:['Управление','Ручное движение и настройки запуска'],maps:['Карты','Сохранённые пространства для навигации'],health:['Состояние','Приводы, датчики и качество связи'],routes:['Места и маршруты','Точки назначения на выбранной карте'],bench:['Стенд','Проверка отдельных подсистем'],ops:['Обслуживание','Подключение и настройки системы'],logs:['Журнал','События и вывод процессов']};
+const pageCopy={control:['Управление','Ручное движение и настройки запуска'],maps:['Карты','Сохранённые пространства для навигации'],health:['Состояние','Приводы, датчики и качество связи'],routes:['Места и маршруты','Точки назначения на выбранной карте'],vision:['YOLO и OpenCV','Камера, распознавание объектов и тест подъезда'],bridges:['Мосты','Съёмка, профиль поверхности и пробный заезд'],bench:['Стенд','Проверка отдельных подсистем'],ops:['Обслуживание','Подключение и настройки системы'],logs:['Журнал','События и вывод процессов']};
 const mobileNavigation=matchMedia('(max-width:900px)');
 function syncNavigation(){document.querySelector('.sidebar').toggleAttribute('inert',mobileNavigation.matches&&!document.body.classList.contains('nav-open'));}
 mobileNavigation.addEventListener('change',syncNavigation);syncNavigation();
@@ -305,6 +347,7 @@ $$('.tab').forEach(b=>b.onclick=()=>{
 $('#clear').onclick=()=>{$('#log').textContent='';};
 $('#pause').onclick=()=>{paused=!paused;$('#pause').textContent=paused?'Продолжить':'Пауза';};
 resetNames();showOptions();connectTeleop();connectLogs();loadMaps().catch(e=>notice(e.message));refreshLoop();
+refreshCamera();
 
 setInterval(()=>{
   if(controlId&&!document.hidden&&teleop?.readyState===WebSocket.OPEN)teleop.send(JSON.stringify({type:'heartbeat'}));
@@ -325,3 +368,69 @@ $('#simulation-toggle').onchange=async event=>{
   }catch(e){notice(e.message);}
   finally{modeBusy=false;updateControls();}
 };
+
+let bridgeRecordingBusy=false;
+async function refreshBridgeRecording(){
+  try{
+    const recording=await get('/api/bridges/recording');
+    $('#bridge-record-status').textContent=recording.message;
+    $('#bridge-record-directory').textContent=recording.directory||'';
+    const active=['starting','recording','saving'].includes(recording.state);
+    $('#bridge-record-start').disabled=bridgeRecordingBusy||active;
+    $('#bridge-record-finish').disabled=bridgeRecordingBusy||!['starting','recording'].includes(recording.state);
+  }catch(error){$('#bridge-record-status').textContent=error.message;}
+  setTimeout(refreshBridgeRecording,2000);
+}
+async function bridgeRecordingAction(operation){
+  if(bridgeRecordingBusy)return;
+  bridgeRecordingBusy=true;
+  $('#bridge-record-start').disabled=true;
+  $('#bridge-record-finish').disabled=true;
+  release();
+  try{
+    const recording=await api('/api/bridges/'+operation);
+    $('#bridge-record-status').textContent=recording.message;
+    $('#bridge-record-directory').textContent=recording.directory||'';
+  }catch(error){notice(error.message);}
+  finally{bridgeRecordingBusy=false;}
+}
+$('#bridge-record-start').onclick=()=>bridgeRecordingAction('start');
+$('#bridge-record-finish').onclick=()=>bridgeRecordingAction('finish');
+refreshBridgeRecording();
+
+{const t=$('#relaxed-lease');if(t){t.checked=relaxedLease;t.onchange=()=>{relaxedLease=t.checked;localStorage.setItem('ijk.relaxed',relaxedLease?'1':'0');if(teleop?.readyState===WebSocket.OPEN)teleop.send(JSON.stringify({type:'relaxed',enabled:relaxedLease}));updateControls();};}}
+
+let targetRequestBusy=false;
+async function targetAction(path){
+  if(targetRequestBusy)return;
+  targetRequestBusy=true;
+  try{
+    const result=await api(path,{distance_m:Number($('#target-distance').value),target_class:$('#target-class').value});
+    $('#target-status').textContent=result.message;
+  }catch(error){notice(error.message);}
+  finally{targetRequestBusy=false;}
+}
+$('#target-start').onclick=()=>targetAction('/api/targets/approach');
+$('#target-cancel').onclick=()=>targetAction('/api/targets/cancel');
+async function pollTargetApproach(){
+  try{
+    const result=await get('/api/targets/approach');
+    $('#target-status').textContent=result.message;
+    const busy=['starting','searching','planning','approaching'].includes(result.state);
+    const select=$('#target-class');
+    const classes=result.classes||[];
+    if(JSON.stringify([...select.options].map(option=>option.value))!==JSON.stringify(classes)){
+      const previous=select.value;
+      select.replaceChildren(...classes.map(label=>new Option(label,label)));
+      if(classes.includes(previous))select.value=previous;
+    }
+    select.disabled=busy||targetRequestBusy||!classes.length;
+    $('#target-class-info').textContent=classes.length===1
+      ? 'Текущая модель и RGB-D детектор поддерживают один класс — '+classes[0]
+      : 'Выберите класс для следующего теста подъезда.';
+    $('#target-start').disabled=busy||targetRequestBusy||!classes.length;
+    $('#target-cancel').disabled=!busy||targetRequestBusy;
+  }catch(error){$('#target-status').textContent=error.message;}
+  setTimeout(pollTargetApproach,1000);
+}
+pollTargetApproach();

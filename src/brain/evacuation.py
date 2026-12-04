@@ -12,6 +12,10 @@ MIN_OBSERVATION_CONFIDENCE = 0.6
 PRE_READ_QR_MAX_AGE_SEC = 3.0
 PRE_READ_QR_STATES = ('APPROACHING_VICTIM', 'WAIT_5_SECONDS')
 QR_PHOTO_RETRY_SEC = 1.5
+START_CELL_MARGIN_M = 0.12
+VICTIM_SEARCH_RADIUS_M = 1.6
+PENDING_VICTIM_MAX_AGE_SEC = 1.5
+TIME_LIMIT_SEC = 300.0
 
 
 def ros_time_seconds(now: Any) -> float | None:
@@ -53,6 +57,16 @@ class Observation:
         return obs
 
 
+def _make_waypoint(sm: Any, x: float, y: float, yaw: float, cell: tuple[int, int], name: str) -> Any:
+    """Construct a Waypoint using the active waypoint class without circular top-level imports."""
+    if sm.current_waypoint is not None:
+        wp_cls = type(sm.current_waypoint)
+    else:
+        from brain.mission_sm import Waypoint
+        wp_cls = Waypoint
+    return wp_cls(x, y, yaw, cell, name)
+
+
 class Evacuation:
     """Pure orchestration owned by MissionStateMachine; ROS operations are asynchronous."""
 
@@ -63,6 +77,7 @@ class Evacuation:
         self.home = None
         self.observations: dict[str, Observation] = {}
         self.victim = None
+        self.movable_object: Observation | None = None
         self.selected_cell = None
         self.stationary_since = None
         self.standing_seconds = 0.0
@@ -86,6 +101,12 @@ class Evacuation:
         self.last_plan = 0.0
         self.last_home_plan = 0.0
         self.landmark_confirmed = False
+        self.target_object: Observation | None = None
+        self.pending_victim: Observation | None = None
+        self.arena_sweep_expanded = False
+        self.started_in_official_cell = False
+        self.collisions = 0
+        self.elapsed_sec: float | None = None
         self.qr_source_started = None
         self.attempt_source_started = None
         self.pre_read_qr_max_age_sec = PRE_READ_QR_MAX_AGE_SEC
@@ -98,6 +119,27 @@ class Evacuation:
         self.pre_read_qr_image_source_stamp: float | None = None
         self.pre_read_qr_image_attempt_id: str = ''
 
+    def official_start_cells(self) -> list[tuple[int, int]]:
+        """Return official start cells from arena config (default [[0, 0]])."""
+        cells = self.map.get('objects', {}).get('start', {}).get('cells') or [[0, 0]]
+        return [(int(c[0]), int(c[1])) for c in cells]
+
+    def official_start_goal(self) -> tuple[float, float, float]:
+        """Return official start pose from arena config (default (0.4, 0.4, 0.0))."""
+        goals = self.map.get('objects', {}).get('start', {}).get('goals') or [[0.4, 0.4, 0.0]]
+        g = goals[0]
+        return float(g[0]), float(g[1]), float(g[2]) if len(g) >= 3 else 0.0
+
+    def is_in_official_start_cell(self, x: float, y: float) -> bool:
+        """Check whether (x, y) is inside an official start cell with 0.12 m interior margin."""
+        cell_size = float(self.map.get('cell_size_m', 0.8))
+        margin = START_CELL_MARGIN_M
+        for cx, cy in self.official_start_cells():
+            if (cx * cell_size + margin <= x <= (cx + 1) * cell_size - margin and
+                    cy * cell_size + margin <= y <= (cy + 1) * cell_size - margin):
+                return True
+        return False
+
     def begin(self) -> None:
         sm = self.sm
         self.__init__(sm)
@@ -105,8 +147,23 @@ class Evacuation:
         self.started = time.monotonic()
         if sm.ros_node and getattr(sm.ros_node, 'node', None):
             self.attempt_source_started = ros_time_seconds(sm.ros_node.node.get_clock().now())
-        self.home = type(sm.current_waypoint)(sm.robot_x, sm.robot_y, sm.robot_yaw,
-                                              (int(sm.robot_x / .8), int(sm.robot_y / .8)), 'start')
+        hx, hy, hyaw = self.official_start_goal()
+        in_official = self.is_in_official_start_cell(sm.robot_x, sm.robot_y)
+        self.started_in_official_cell = in_official
+        if in_official:
+            self.home = _make_waypoint(
+                sm, sm.robot_x, sm.robot_y, sm.robot_yaw,
+                (math.floor(sm.robot_x / .8), math.floor(sm.robot_y / .8)), 'start'
+            )
+        else:
+            sm._log(
+                'WARN',
+                f'Запуск вне официальной стартовой ячейки ({sm.robot_x:.2f}, {sm.robot_y:.2f}); '
+                f'возврат принудительно на ({hx:.2f}, {hy:.2f})'
+            )
+            self.home = _make_waypoint(
+                sm, hx, hy, hyaw, (math.floor(hx / .8), math.floor(hy / .8)), 'start'
+            )
         sm.victim_found = sm.victim_detected = sm.qr_scanned = sm.evacuated_home = False
         sm.qr_code_data = sm.latest_qr_text = None
         sm.latest_qr_received_at = None
@@ -116,29 +173,168 @@ class Evacuation:
         self.interpretation = copy.deepcopy(sm.command_interpretation.to_dict()) if sm.command_interpretation else None
         sm._log('STATE', f'Попытка {self.attempt_id}, версия карты {self.map_version}')
 
-    def observe(self, data: dict, now: float) -> None:
-        obs = Observation.parse(data, self.attempt_id, now)
+    def _in_map_bounds(self, x: float, y: float) -> bool:
+        size_m = self.map.get('size_m', [4.0, 4.0])
+        return 0.0 <= x <= float(size_m[0]) and 0.0 <= y <= float(size_m[1])
+
+    def _confirm_victim(self, obs: Observation) -> None:
         sm = self.sm
-        if sm.state.value != 'SEARCHING_VICTIM':
-            return
-        # Restrict observations to the selected landmark's inspection region.
-        points = sm.inspection_waypoints
-        if not points or min(math.hypot(obs.position[0]-p.x, obs.position[1]-p.y) for p in points) > 1.2:
-            return
-        if obs.label != 'victim':
-            self.observations[obs.label] = obs
-            if obs.label == getattr(sm.command_interpretation, 'target_landmark_id', None):
-                self.landmark_confirmed = True
-            return
-        if self.victim is not None:
-            return  # Keep the position and paths from the confirmation that started planning.
         self.observations[obs.label] = self.victim = obs
-        self.landmark_confirmed = True
+        self.pending_victim = None
         sm.victim_found = sm.victim_detected = True
         self.last_stage = 'VICTIM_FOUND'
+        sm._cancel_nav_goal()
+        sm.state = type(sm.state).SEARCHING_VICTIM
         sm._log('VISION', 'Фигурка подтверждена по кадру и глубине; проверка доступных ячеек')
         sm._publish_zero_velocity()
         self.request_paths()
+
+    def _rebuild_search_around_object(self, target_obs: Observation) -> None:
+        sm = self.sm
+        cell_size = float(self.map.get('cell_size_m', 0.8))
+        grid_size = self.map.get('grid_size', [5, 5])
+        gx, gy = int(grid_size[0]), int(grid_size[1])
+        blocked = {tuple(c) for c in self.map.get('blocked_cells', [])} | set(getattr(sm, 'blocked_cells', set()))
+        tx, ty = target_obs.position[0], target_obs.position[1]
+        local_search = bool(getattr(sm.command_interpretation, 'local_object_id', None))
+        object_cell = (math.floor(tx / cell_size), math.floor(ty / cell_size))
+        candidates = []
+        for cx in range(gx):
+            for cy in range(gy):
+                if (cx, cy) in blocked:
+                    continue
+                if local_search and max(abs(cx-object_cell[0]), abs(cy-object_cell[1])) != 1:
+                    continue
+                px = (cx + 0.5) * cell_size
+                py = (cy + 0.5) * cell_size
+                dist = math.hypot(px - tx, py - ty)
+                if 0.32 <= dist <= VICTIM_SEARCH_RADIUS_M:
+                    if (not sm.mock_mode and sm.ros_node and hasattr(sm.ros_node, 'navigation')
+                            and not sm.ros_node.navigation.free(px, py)):
+                        continue
+                    yaw = math.atan2(ty - py, tx - px)
+                    candidates.append(_make_waypoint(sm, px, py, yaw, (cx, cy), f'{target_obs.label}_search_{cx}_{cy}'))
+        if not candidates:
+            return
+        ordered = sm._order_waypoints_from_robot(candidates) if hasattr(sm, '_order_waypoints_from_robot') else candidates
+        if not ordered:
+            return
+        if sm.state.value == 'SEARCHING_VICTIM' and math.hypot(sm.robot_x - tx, sm.robot_y - ty) <= VICTIM_SEARCH_RADIUS_M:
+            sm.scan_center_yaw = math.atan2(ty - sm.robot_y, tx - sm.robot_x)
+            prefix = list(sm.waypoints_queue[:sm.current_waypoint_idx + 1])
+            robot_cell = sm.robot_cell() if hasattr(sm, 'robot_cell') else (int(sm.robot_x / cell_size), int(sm.robot_y / cell_size))
+            sm.waypoints_queue = prefix + [wp for wp in ordered if wp.cell != robot_cell]
+            return
+        prefix = list(sm.waypoints_queue[:sm.current_waypoint_idx])
+        sm.waypoints_queue = prefix + ordered
+        sm.current_waypoint_idx = len(prefix)
+        sm.current_waypoint = sm.waypoints_queue[sm.current_waypoint_idx]
+        sm.spin_step, sm.spin_phase, sm.spin_timer = 0, 'ROTATE', 0.0
+        sm.state = type(sm.state).NAVIGATING_TO_LANDMARK
+        sm._cancel_nav_goal()
+        sm._publish_goal_pose(sm.current_waypoint)
+
+    def expand_search_to_arena(self) -> bool:
+        """Expand search once to remaining arena sweep vantage points if local_object_id was not found."""
+        sm = self.sm
+        interp = sm.command_interpretation
+        local_object_id = getattr(interp, 'local_object_id', None) or None
+        if self.arena_sweep_expanded or self.landmark_confirmed or not local_object_id:
+            return False
+        self.arena_sweep_expanded = True
+        try:
+            from brain.llm_client import arena_sweep_goals
+        except ImportError:
+            from llm_client import arena_sweep_goals
+        cell_size = float(self.map.get('cell_size_m', 0.8))
+        visited_cells = {wp.cell for wp in (sm.waypoints_queue or [])}
+        blocked = {tuple(c) for c in self.map.get('blocked_cells', [])} | set(getattr(sm, 'blocked_cells', set()))
+        new_wps = []
+        for g in arena_sweep_goals(self.map):
+            cx = int(g['x'] / cell_size)
+            cy = int(g['y'] / cell_size)
+            if (cx, cy) in visited_cells or (cx, cy) in blocked:
+                continue
+            visited_cells.add((cx, cy))
+            new_wps.append(_make_waypoint(sm, g['x'], g['y'], g['yaw'], (cx, cy), f'arena_sweep_{cx}_{cy}'))
+        ordered = sm._order_waypoints_from_robot(new_wps) if hasattr(sm, '_order_waypoints_from_robot') else new_wps
+        if not ordered:
+            return False
+        start_idx = len(sm.waypoints_queue)
+        sm.waypoints_queue.extend(ordered)
+        sm.current_waypoint_idx = start_idx
+        sm.current_waypoint = sm.waypoints_queue[start_idx]
+        sm.state = type(sm.state).NAVIGATING_TO_LANDMARK
+        sm._log('NAV', f'Объект {local_object_id} не найден у исходного ориентира; расширение поиска на арену ({len(ordered)} точек)')
+        sm._publish_goal_pose(sm.current_waypoint)
+        return True
+
+    def observe(self, data: dict, now: float) -> None:
+        obs = Observation.parse(data, self.attempt_id, now)
+        sm = self.sm
+        if sm.state.value not in ('SEARCHING_VICTIM', 'NAVIGATING_TO_LANDMARK'):
+            return
+        if not self._in_map_bounds(obs.position[0], obs.position[1]):
+            return
+        interp = sm.command_interpretation
+        local_object_id = getattr(interp, 'local_object_id', None) or None
+        target_id = getattr(interp, 'target_landmark_id', None) or None
+        required_object_id = local_object_id or target_id
+
+        if obs.label != 'victim':
+            self.observations[obs.label] = obs
+            if required_object_id and obs.label == required_object_id and not self.landmark_confirmed:
+                self.target_object = obs
+                if local_object_id and obs.label == local_object_id:
+                    self.movable_object = obs
+                self.landmark_confirmed = True
+                self.last_stage = 'OBJECT_FOUND'
+                sm._log('VISION', f'Целевой объект {required_object_id} подтверждён в ({obs.position[0]:.2f}, {obs.position[1]:.2f})')
+                pending = None if local_object_id else self.pending_victim
+                self.pending_victim = None
+                if (pending is not None
+                        and 0.0 <= now - pending.stamp <= PENDING_VICTIM_MAX_AGE_SEC
+                        and math.hypot(pending.position[0] - obs.position[0],
+                                       pending.position[1] - obs.position[1]) <= VICTIM_SEARCH_RADIUS_M):
+                    bridge_ok = True
+                    if getattr(sm.ros_node, 'bridge_reference', None):
+                        from brain.bridge_route import in_corner
+                        if in_corner(*pending.position[:2]) and not in_corner(sm.robot_x, sm.robot_y):
+                            bridge_ok = False
+                    if bridge_ok and self.victim is None:
+                        self._confirm_victim(pending)
+                        return
+                self._rebuild_search_around_object(obs)
+            return
+
+        if required_object_id and not self.landmark_confirmed:
+            if not local_object_id:
+                self.pending_victim = obs
+            return
+
+        if self.target_object is not None:
+            if local_object_id and obs.stamp <= self.target_object.stamp:
+                return
+            if math.hypot(obs.position[0] - self.target_object.position[0],
+                          obs.position[1] - self.target_object.position[1]) > VICTIM_SEARCH_RADIUS_M:
+                return
+        elif not local_object_id:
+            cell_size = float(self.map.get('cell_size_m', 0.8))
+            target_cells = self.map.get('objects', {}).get(target_id, {}).get('cells', []) if target_id else []
+            anchors = [(p.x, p.y) for p in (sm.inspection_waypoints or ())]
+            anchors.extend(((c[0] + 0.5) * cell_size, (c[1] + 0.5) * cell_size) for c in target_cells)
+            if not anchors or min(math.hypot(obs.position[0] - ax, obs.position[1] - ay) for ax, ay in anchors) > VICTIM_SEARCH_RADIUS_M:
+                return
+        else:
+            return
+
+        if getattr(sm.ros_node, 'bridge_reference', None):
+            from brain.bridge_route import in_corner
+            if in_corner(*obs.position[:2]) and not in_corner(sm.robot_x, sm.robot_y):
+                return
+        if self.victim is not None:
+            return  # Keep the position and paths from the confirmation that started planning.
+        self._confirm_victim(obs)
 
     def request_paths(self) -> None:
         sm = self.sm
@@ -147,7 +343,7 @@ class Evacuation:
         if sm.mock_mode:
             for x in range(5):
                 for y in range(5):
-                    if [x, y] not in self.map.get('blocked_cells', []):
+                    if [x, y] not in self.map.get('blocked_cells', []) and (x, y) not in sm.blocked_cells:
                         self.paths[x, y] = math.hypot(.4+.8*x-sm.robot_x, .4+.8*y-sm.robot_y)
             self.paths_at = time.monotonic()
         elif sm.ros_node:
@@ -159,14 +355,15 @@ class Evacuation:
             return
         vx, vy, _ = self.victim.position
         candidates = [cell for cell in self.paths
-                      if math.hypot(.4+.8*cell[0]-vx, .4+.8*cell[1]-vy) >= .32
-                      and (sm.mock_mode or sm.ros_node.navigation.free(.4+.8*cell[0], .4+.8*cell[1]))]
+                      if cell not in sm.blocked_cells
+                      and math.dist(self.approach_point(cell), (vx, vy)) >= .32
+                      and (sm.mock_mode or sm.ros_node.navigation.free(*self.approach_point(cell)))]
         if not candidates:
             return
-        cell = min(candidates, key=lambda c: (round(math.hypot(.4+.8*c[0]-vx, .4+.8*c[1]-vy), 6), self.paths[c], c))
+        cell = min(candidates, key=lambda c: (round(math.dist(self.approach_point(c), (vx, vy)), 6), self.paths[c], c))
         self.selected_cell = cell
-        x, y = .4+.8*cell[0], .4+.8*cell[1]
-        sm.current_waypoint = type(sm.current_waypoint)(x, y, math.atan2(vy-y, vx-x), cell, 'victim_approach')
+        x, y = self.approach_point(cell)
+        sm.current_waypoint = _make_waypoint(sm, x, y, math.atan2(vy-y, vx-x), cell, 'victim_approach')
         sm._cancel_nav_goal()
         if (cell == (int(sm.robot_x/.8), int(sm.robot_y/.8)) and
                 math.hypot(sm.robot_x-vx, sm.robot_y-vy) >= .32 and
@@ -180,6 +377,12 @@ class Evacuation:
         sm.state = type(sm.state).APPROACHING_VICTIM
         sm._log('NAV', f'Ближайшая доступная ячейка {cell}, путь {self.paths[cell]:.2f} м')
         sm._publish_goal_pose(sm.current_waypoint)
+
+    def approach_point(self, cell):
+        reference = getattr(self.sm.ros_node, 'bridge_reference', None)
+        if reference and cell == (4, 4):
+            return tuple(reference['corner_view'][:2])
+        return .4+.8*cell[0], .4+.8*cell[1]
 
     def odometry(self, vx: float, vy: float, wz: float) -> None:
         now = time.monotonic()
@@ -196,6 +399,11 @@ class Evacuation:
         self.clear_pre_read_qr()
         self.reason = reason
         sm._cancel_nav_goal()
+        if self.home is None:
+            hx, hy, hyaw = self.official_start_goal()
+            self.home = _make_waypoint(
+                sm, hx, hy, hyaw, (math.floor(hx / .8), math.floor(hy / .8)), 'start'
+            )
         sm.current_waypoint = self.home
         sm.state = type(sm.state).RETURNING_HOME
         self.stationary_since = None
@@ -328,8 +536,11 @@ class Evacuation:
         elif now-self.paths_at > 2 and now-self.last_home_plan > 2:
             sm.ros_node.plan_home(self.attempt_id)
             self.last_home_plan = now
-        reserve = max(30., (self.home_length / .15 + 20) if self.home_length is not None and now-self.paths_at <= 5 else 60.)
-        if elapsed >= 300-reserve and state != 'RETURNING_HOME':
+        reference = getattr(sm.ros_node, 'bridge_reference', None)
+        speed = float(reference['calibration']['max_speed_m_s']) if reference else .15
+        reserve = max(30., (self.home_length / speed + 20) if self.home_length is not None and now-self.paths_at <= 5 else 60.)
+        if (elapsed >= 300-reserve and state != 'RETURNING_HOME'
+                and getattr(sm.ros_node, 'bridge_stage', None) != 'crossing'):
             self.return_home('Сохранение времени на обратный путь')
             state = sm.state.value
         if not sm.mock_mode and self.victim is not None and math.dist(
@@ -343,12 +554,13 @@ class Evacuation:
         if sm.mock_mode and state in {'NAVIGATING_TO_LANDMARK', 'APPROACHING_VICTIM', 'RETURNING_HOME'}:
             sm._step_mock_kinematics(dt)
         if state == 'NAVIGATING_TO_LANDMARK':
-            if sm._check_reached_waypoint(sm.current_waypoint):
+            if sm._route_arrived():
                 sm.state = type(sm.state).SEARCHING_VICTIM
                 sm._cancel_nav_goal()
                 sm.spin_step, sm.spin_phase, sm.spin_timer = 0, 'ROTATE', 0.
                 sm.scan_center_yaw = sm._landmark_bearing()
-                self.last_stage = 'LANDMARK_REACHED'
+                self.last_stage = ('SEARCH_NEAR_OBJECT' if self.target_object else 'SEARCH_LOCAL_OBJECT'
+                                   if getattr(sm.command_interpretation, 'local_object_id', None) else 'LANDMARK_REACHED')
                 sm._publish_zero_velocity()
         elif state == 'SEARCHING_VICTIM':
             if sm.victim_found:
@@ -358,7 +570,7 @@ class Evacuation:
             else:
                 sm._handle_spin_and_scan(dt)
         elif state == 'APPROACHING_VICTIM':
-            if sm._check_reached_waypoint(sm.current_waypoint):
+            if sm._route_arrived():
                 sm._cancel_nav_goal()
                 sm.state = type(sm.state).WAIT_5_SECONDS
                 self.stationary_since = None
@@ -413,8 +625,12 @@ class Evacuation:
             else:
                 sm._publish_zero_velocity()
         elif state == 'RETURNING_HOME':
-            if sm._check_reached_waypoint(self.home) and self.still():
-                sm.evacuated_home = True
+            if sm._route_arrived() and self.still():
+                if self.is_in_official_start_cell(sm.robot_x, sm.robot_y):
+                    sm.evacuated_home = True
+                else:
+                    sm.evacuated_home = False
+                    sm._log('WARN', f'Возврат завершён вне официальной стартовой ячейки ({sm.robot_x:.2f}, {sm.robot_y:.2f})')
                 self.finish()
         if sm.ros_node and getattr(sm.ros_node, 'goal_status', None) in (5, 6):
             sm.ros_node.goal_status = None
@@ -443,6 +659,8 @@ class Evacuation:
     def finish(self) -> None:
         sm = self.sm
         self.clear_pre_read_qr()
+        if self.started is not None:
+            self.elapsed_sec = max(0.0, time.monotonic() - self.started)
         self.outcome = 'COMPLETE' if all((sm.llm_parsed, self.landmark_confirmed, sm.victim_found, self.standing_done, sm.qr_scanned, sm.evacuated_home)) else 'PARTIAL'
         sm.state = type(sm.state).MISSION_COMPLETE
         sm.mission_end_time = time.time()
@@ -451,14 +669,59 @@ class Evacuation:
         sm._log('STATE', f'Итог {self.outcome}; последний этап {self.last_stage}; {self.reason}')
         sm.save_protocol_to_disk()
 
+    def score_breakdown(self) -> dict:
+        """Compute 2026 Final competition score breakdown."""
+        sm = self.sm
+        llm_ok = bool(sm.llm_parsed)
+        llm_points = 100 if llm_ok else 0
+        object_found_points = 120 if (llm_ok and self.landmark_confirmed) else 0
+        hold_points = 100 if (llm_ok and self.standing_done) else 0
+        qr_points = 50 if (llm_ok and sm.qr_scanned) else 0
+        evacuated_in_start = (
+            llm_ok
+            and bool(sm.victim_found)
+            and bool(sm.evacuated_home)
+            and self.is_in_official_start_cell(sm.robot_x, sm.robot_y)
+        )
+        evacuation_points = 130 if evacuated_in_start else 0
+        collision_penalty = -50 * int(self.collisions)
+        base_score = llm_points + object_found_points + hold_points + qr_points + evacuation_points + collision_penalty
+        if self.elapsed_sec is not None:
+            elapsed = self.elapsed_sec
+        elif self.started is not None:
+            elapsed = max(0.0, time.monotonic() - self.started)
+        else:
+            elapsed = TIME_LIMIT_SEC
+        remaining_sec = max(0.0, TIME_LIMIT_SEC - elapsed)
+        time_bonus = round(remaining_sec * (max(0.0, base_score) / 500.0) * (1.0 / 6.0), 2)
+        total = round(base_score + time_bonus, 2)
+        return {
+            'llm': llm_points,
+            'object_found': object_found_points,
+            'hold_5s': hold_points,
+            'qr_read': qr_points,
+            'evacuation': evacuation_points,
+            'collisions': int(self.collisions),
+            'collision_penalty': collision_penalty,
+            'base_score': base_score,
+            'remaining_time_sec': round(remaining_sec, 2),
+            'time_bonus': time_bonus,
+            'total': total,
+        }
+
     def protocol(self) -> dict:
         return {'attempt_id': self.attempt_id, 'map_version': self.map_version,
                 'interpretation': self.interpretation,
                 'home': asdict(self.home) if self.home else None,
+                'started_in_official_cell': self.started_in_official_cell,
                 'victim': asdict(self.victim) if self.victim else None,
+                'target_object': asdict(self.target_object) if self.target_object else None,
                 'local_objects': {k: asdict(v) for k,v in self.observations.items() if k != 'victim'},
+                'movable_object_confirmed': self.movable_object is not None,
                 'selected_cell': self.selected_cell, 'standing_seconds': self.standing_seconds,
                 'standing_done': self.standing_done, 'outcome': self.outcome,
                 'landmark_confirmed': self.landmark_confirmed,
+                'collisions': int(self.collisions),
+                'score': self.score_breakdown(),
                 'last_stage': self.last_stage, 'reason': self.reason,
                 'qr_image_jpeg_b64': self.sm.latest_qr_image_b64 if self.sm.qr_scanned else None}

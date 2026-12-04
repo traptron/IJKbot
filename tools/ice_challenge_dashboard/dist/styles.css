@@ -5,3 +5,16 @@
 .sector-value.green{color:#77e3b4}.sector-value.red{color:#ff9794}.sector-value.middle{color:#f5d38d}
 .connection-bottom{display:flex;align-items:center;justify-content:space-between;gap:12px}.connection-bottom span{font-size:11px;color:#8aa5b5}.connection-bottom button{border:0;background:none;color:#8bd8ef;font-size:11px;font-weight:800;white-space:nowrap;padding:0}.connection-bottom button:hover,.connection-bottom button:focus-visible{text-decoration:underline;outline:none}@media(max-width:520px){.connection-bottom{align-items:flex-start;flex-direction:column}}
 .diagnostics{margin-top:30px;padding:24px 28px;border:1px solid #31516a;border-radius:16px;background:#102536}.diagnostics-heading{display:flex;justify-content:space-between;align-items:end;gap:14px}.diagnostics h2{margin:6px 0 0;font-size:19px;letter-spacing:-.04em}.diagnostics-heading>span{font-size:12px;color:#8aa5b5}.diagnostics p{margin:11px 0 16px;color:#9db2c0;font-size:13px;line-height:1.55}.log-list{list-style:none;padding:0;margin:0;max-height:250px;overflow:auto;border-top:1px solid #31516a}.log-entry{display:flex;align-items:baseline;gap:14px;padding:10px 0;border-bottom:1px solid #ffffff12;font-size:13px;color:#c3d6e0;overflow-wrap:anywhere}.log-entry time{flex:none;color:#7798aa;font-size:11px;font-weight:700}.log-entry.error{color:#ffaaa4}.log-entry.warning{color:#f3d09a}.log-entry.info{color:#9edfd1}.log-entry small{margin-left:auto;color:#8ca9ba;font-size:11px}.log-empty{padding:14px 0;color:#8aa5b5;font-size:13px}@media(max-width:520px){.diagnostics{padding:20px}.log-entry{display:block}.log-entry time{display:block;margin-bottom:3px}}
+
+.mission-panel { padding: 1.25rem; margin-bottom: 1.25rem; background: #0c2034; border: 1px solid #26425a; border-radius: 14px; }
+.mission-header, .mission-controls { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; }
+.mission-header { justify-content: space-between; }
+.mission-panel h2, .mission-panel p { margin: .25rem 0 .55rem; }
+.mission-controls button { border: 1px solid transparent; border-radius: 8px; padding: .65rem 1rem; font: inherit; font-weight: 700; color: #071322; background: #83e3ff; cursor: pointer; }
+#mission-stop { background: #ff6b70; }
+.mission-controls button:disabled { opacity: .48; cursor: default; }
+#mission-track { display: flex; gap: .5rem; flex-wrap: wrap; padding: 0; list-style: none; }
+#mission-track li { padding: .35rem .65rem; border: 1px solid #385168; border-radius: 6px; }
+#mission-track [aria-current] { border-color: #83e3ff; background: #214864; }
+#mission-track .done { color: #91e6ba; }
+#mission-state.stop { color: #ff9296; }

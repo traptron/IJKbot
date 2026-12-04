@@ -36,9 +36,11 @@ def is_ssh_responsive(ip: str, user: str, timeout: int = 2) -> bool:
             "-o", "BatchMode=yes",
             "-o", "StrictHostKeyChecking=no",
             "-o", f"ConnectTimeout={timeout}",
-            f"{user}@{ip}",
-            "hostname",
         ]
+        identity = os.environ.get("IJK_SSH_IDENTITY_FILE")
+        if identity:
+            cmd += ["-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-i", identity]
+        cmd += [f"{user}@{ip}", "hostname"]
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout + 1, text=True)
         if proc.returncode == 0:
             return True
@@ -123,7 +125,7 @@ def discover_robot(config: IjkConfig, explicit_host: Optional[str] = None, verbo
     candidate = explicit_host or os.environ.get("ROBOT_IP") or os.environ.get("PI_HOST")
     if candidate:
         report(f"[discovery] Проверка указанного хоста: {candidate}...")
-        if check(candidate,2):
+        if check(candidate,4):
             save_last_ip(candidate)
             return candidate
         report(f"[discovery] Предупреждение: указанный хост {candidate} не отвечает по SSH.")
@@ -132,7 +134,7 @@ def discover_robot(config: IjkConfig, explicit_host: Optional[str] = None, verbo
     cached_ip = get_cached_ip()
     if cached_ip:
         report(f"[discovery] Проверка сохранённого IP из кэша: {cached_ip}...")
-        if check(cached_ip,2):
+        if check(cached_ip,4):
             return cached_ip
 
     # 3. mDNS names: preserve the configured primary and try aliases as fallbacks.
@@ -141,14 +143,14 @@ def discover_robot(config: IjkConfig, explicit_host: Optional[str] = None, verbo
         report(f"[discovery] Поиск по mDNS: {hostname}...")
         mdns_ip = resolve_mdns(hostname)
         if not mdns_ip:report(f"[discovery] mDNS: имя {hostname} не найдено")
-        if mdns_ip and check(mdns_ip,2):
+        if mdns_ip and check(mdns_ip,4):
             save_last_ip(mdns_ip)
             return mdns_ip
 
     # 4. Known hosts from config
     for host in config.network.known_hosts:
         report(f"[discovery] Проверка известного IP: {host}...")
-        if check(host,2):
+        if check(host,4):
             save_last_ip(host)
             return host
 
@@ -163,4 +165,3 @@ def discover_robot(config: IjkConfig, explicit_host: Optional[str] = None, verbo
             return found
 
     return None
-

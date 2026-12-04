@@ -58,7 +58,13 @@ class Runner:
     def is_remote_tmux_running(self) -> bool:
         if not self.robot_ip or self.local:
             return False
-        res = self.run_remote_ssh(f"tmux has-session -t {TMUX_SESSION} 2>/dev/null", timeout=4)
+        # A failed launch leaves the tmux shell waiting in `read`.
+        # Only a pane with a live child process represents a running stack.
+        res = self.run_remote_ssh(
+            f"pane=$(tmux display-message -pt ={TMUX_SESSION}: '#{{pane_pid}}' 2>/dev/null) || exit 1; "
+            'case "$pane" in (""|*[!0-9]*) exit 1;; esac; '
+            'pgrep -P "$pane" >/dev/null', timeout=4,
+        )
         return res.returncode == 0
 
     def kill_remote_tmux(self) -> None:

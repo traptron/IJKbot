@@ -26,6 +26,7 @@ setup(
             'semantic_training = brain.semantic_training:main',
             'llm_client = brain.llm_client:main',
             'mission_sm = brain.mission_sm:main',
+            'ice_executor = brain.ice_executor:main',
             'dashboard_app = brain.dashboard_app:main',
         ],
     },

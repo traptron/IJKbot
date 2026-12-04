@@ -20,6 +20,7 @@
   <exec_depend>nav2_behaviors</exec_depend>
   <exec_depend>nav2_bt_navigator</exec_depend>
   <exec_depend>nav2_lifecycle_manager</exec_depend>
+  <exec_depend>nav2_msgs</exec_depend>
   <exec_depend>nav2_map_server</exec_depend>
   <exec_depend>nav2_amcl</exec_depend>
   <exec_depend>nav2_controller</exec_depend>
@@ -27,6 +28,7 @@
   <exec_depend>nav2_velocity_smoother</exec_depend>
   <exec_depend>rviz2</exec_depend>
   <exec_depend>rclpy</exec_depend>
+  <exec_depend>tf2_ros_py</exec_depend>
   <exec_depend>brain</exec_depend>
   <exec_depend>visualization_msgs</exec_depend>
   <exec_depend>nav2_rviz_plugins</exec_depend>

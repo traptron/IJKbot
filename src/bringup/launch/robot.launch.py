@@ -63,13 +63,13 @@ def generate_launch_description():
 
     declare_color_profile = DeclareLaunchArgument(
         'color_profile',
-        default_value='640x480x15',
+        default_value='1920x1080x15',
         description='Профиль цветной камеры RealSense: разрешение и FPS'
     )
 
     declare_depth_profile = DeclareLaunchArgument(
         'depth_profile',
-        default_value='640x480x15',
+        default_value='848x480x15',
         description='Профиль модуля глубины RealSense: разрешение и FPS'
     )
 
@@ -179,8 +179,9 @@ def generate_launch_description():
     )
 
     rplidar_node = Node(
-        package='sllidar_ros2',
-        executable='sllidar_node',
+        package='bringup',
+        executable='sensor_supervisor.py',
+        arguments=['lidar'],
         name='rplidar_a2m8',
         output='screen',
         parameters=[{
@@ -212,6 +213,11 @@ def generate_launch_description():
         DeclareLaunchArgument('use_sim_time', default_value='false'),
         DeclareLaunchArgument('motor_cmd_vel_topic', default_value='/cmd_vel'),
         DeclareLaunchArgument('monitor_cmd_vel_topic', default_value='/cmd_vel'),
+        DeclareLaunchArgument('enable_brushes', default_value='false'),
+        DeclareLaunchArgument('brush_port', default_value='/dev/serial/by-id/usb-1a86_USB_Single_Serial_5C4C203898-if00'),
+        Node(package='bringup', executable='brush_driver.py', output='screen',
+             parameters=[{'port': LaunchConfiguration('brush_port')}],
+             condition=IfCondition(LaunchConfiguration('enable_brushes'))),
         declare_enable_camera,
         declare_enable_motors,
         declare_enable_lidar,

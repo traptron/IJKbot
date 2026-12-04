@@ -79,6 +79,7 @@ profiles:
     enable_lidar: true
 
   mapping:
+    color_profile: "640x480x15"
     description: "Построение карты помещения (SLAM Toolbox + RViz + Teleop)"
     max_linear_velocity: 0.20
     enable_robot: true

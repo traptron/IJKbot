@@ -4,7 +4,7 @@ import re
 
 
 class WebGuard:
-    def __init__(self, clock=time.monotonic, timeout=.5):
+    def __init__(self, clock=time.monotonic, timeout=1.5):
         self.clock, self.timeout = clock, timeout
         self.token = None
         self.seq = -1
@@ -42,7 +42,7 @@ class WebGuard:
 
     def tick(self):
         if self.state == 'armed' and self.clock() - self.last > self.timeout:
-            self.state, self.reason = 'latched', 'Потеря управляющей связи (>0,5 с)'
+            self.state, self.reason = 'latched', f'Потеря управляющей связи (>{self.timeout:g} с)'
         return self.state == 'latched'
 
     def snapshot(self):

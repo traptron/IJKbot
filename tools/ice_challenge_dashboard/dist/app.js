@@ -296,13 +296,88 @@ $("#dialog-image").addEventListener("error", () => {
 $("#photo-dialog").addEventListener("click", (event) => { if (event.target === $("#photo-dialog")) event.target.close(); });
 
 render(SAMPLE, null);
-const savedEndpoint = localStorage.getItem("iceChallengeEndpoint");
-if (savedEndpoint) {
-  const endpoint = safeUrl(savedEndpoint);
-  if (endpoint) {
-    endpointInput.value = savedEndpoint;
-    liveEndpoint = endpoint;
-    refresh();
-    timer = setInterval(refresh, 3000);
+const savedEndpoint = localStorage.getItem("iceChallengeEndpoint") || "/api/results";
+const endpoint = safeUrl(savedEndpoint);
+if (endpoint) {
+  endpointInput.value = savedEndpoint;
+  liveEndpoint = endpoint;
+  refresh();
+  timer = setInterval(refresh, 3000);
+}
+
+const missionPhases = {
+  idle: "Готов к старту", to_observation: "Едет к обзорной точке",
+  aim_animal: "Поворачивается для поиска животного", watch_animal: "Ищет животное",
+  to_staging: "Едет к точке подъезда", aim_elements: "Поворачивается к арматуре",
+  watch_elements: "Считывает арматуру", aim_clean: "Разворачивается для чистки",
+  brush_min: "Включает щётки", approach: "Подъезжает к лунке",
+  ramp_up: "Разгоняет щётки", clean: "Чистит", brush_off: "Выключает щётки",
+  coast: "Ждёт остановки щёток", retreat: "Отъезжает назад", return: "Возвращается на старт",
+  done: "Миссия завершена", abort: "Миссия остановлена",
+};
+const missionRoute = ["Старт", "Обзор левой пары", "L1", "L2", "Обзор правой пары", "R1", "R2", "Возврат"];
+const track = $("#mission-track");
+track.replaceChildren(...missionRoute.map((label) => make("li", "", label)));
+let startPending = false;
+let stopPending = false;
+
+function renderMission(payload) {
+  const { mission, estopped } = payload;
+  const phase = mission?.phase;
+  const station = Number.isInteger(mission?.station) ? mission.station : 0;
+  let active = null;
+  if (phase === "idle") active = 0;
+  else if (phase === "return" || phase === "done") active = 7;
+  else if (station >= 1 && station <= 4) {
+    if (["to_observation", "aim_animal", "watch_animal"].includes(phase)) active = station <= 2 ? 1 : 4;
+    else if (phase === "to_staging") active = station <= 2 ? 2 : 5;
+    else active = [2, 3, 5, 6][station - 1];
+  }
+  [...track.children].forEach((item, index) => {
+    const cleaned = Array.isArray(mission?.cleaned) && mission.cleaned.some((slot) => [2, 3, 5, 6][slot - 1] === index);
+    item.textContent = missionRoute[index] + (cleaned ? " ✓" : "");
+    item.toggleAttribute("aria-current", index === active && !estopped);
+    if (item.hasAttribute("aria-current")) item.setAttribute("aria-current", "step");
+    item.classList.toggle("done", cleaned);
+  });
+  const status = $("#mission-state");
+  status.classList.toggle("stop", Boolean(estopped));
+  status.textContent = estopped
+    ? (payload.stopConfirmed ? "Экстренный стоп · автомат подтвердил отмену" : "Экстренный стоп · ожидается подтверждение автомата")
+    : (phase === "idle" && !payload.detectorReady ? "Ожидаем кадр и YOLO детектор" :
+      (missionPhases[phase] || (payload.ros ? "Нет данных от автомата" : "ROS 2 недоступен")));
+  $("#brush-speed").textContent = Number.isFinite(payload.brushSpeed) ? `${payload.brushSpeed.toFixed(1)} / 200` : "Нет данных";
+  $("#mission-start").disabled = !payload.canStart || startPending || stopPending;
+  $("#mission-stop").disabled = !payload.ros || stopPending;
+}
+
+async function refreshMission() {
+  try {
+    const response = await fetch("/api/mission", {cache: "no-store"});
+    if (!response.ok) throw new Error();
+    renderMission(await response.json());
+  } catch {
+    renderMission({});
+    $("#mission-state").textContent = "Нет связи с сервером панели";
+  }
+  setTimeout(refreshMission, 500);
+}
+
+async function sendMissionCommand(command) {
+  if (command === "start") startPending = true;
+  else stopPending = true;
+  $("#mission-start").disabled = true;
+  if (stopPending) $("#mission-stop").disabled = true;
+  try {
+    const response = await fetch(`/api/mission/${command}`, {method: "POST", headers: {"X-Ice-Command": "1"}});
+    $("#mission-message").textContent = (await response.json()).message;
+  } catch {
+    $("#mission-message").textContent = "Связь прервалась. Команда не подтверждена.";
+  } finally {
+    if (command === "start") startPending = false;
+    else stopPending = false;
   }
 }
+$("#mission-start").addEventListener("click", () => sendMissionCommand("start"));
+$("#mission-stop").addEventListener("click", () => sendMissionCommand("estop"));
+refreshMission();

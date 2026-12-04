@@ -9,8 +9,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SERVER_CONF="${SCRIPT_DIR}/chrony/chrony_server.conf"
 CLIENT_CONF="${SCRIPT_DIR}/chrony/chrony_client.conf"
 
-PI_HOST="${PI_HOST:-${ROBOT_IP:-10.197.37.154}}"
-PI_USER="${ROBOT_USER:-otmorozki}"
+# Raspberry Pi — отдельный маршрутизатор; ROBOT_IP теперь указывает на Orin.
+PI_HOST="${PI_HOST:-10.42.76.2}"
+PI_USER="${PI_USER:-otmorozki}"
 
 print_usage() {
     echo "Использование: $0 [server | client | deploy-pi]"

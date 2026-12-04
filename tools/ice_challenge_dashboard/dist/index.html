@@ -32,6 +32,19 @@
           </div>
         </section>
 
+        <section class="mission-panel" aria-labelledby="mission-title">
+          <div class="mission-header">
+            <div><h2 id="mission-title">Миссия робота</h2><p id="mission-state">Ожидание телеметрии</p></div>
+            <div class="mission-controls">
+              <button id="mission-start" type="button" disabled>Старт</button>
+              <button id="mission-stop" type="button" disabled>Экстренный стоп</button>
+            </div>
+          </div>
+          <p>Скорость щёток <strong id="brush-speed">—</strong></p>
+          <ol id="mission-track" aria-label="Маршрут по лункам"></ol>
+          <p id="mission-message" role="status"></p>
+        </section>
+
         <section class="overview" aria-label="Общая сводка">
           <div class="overview-item"><div class="overview-icon snow">✳</div><div><span>Всего арматур</span><strong>04</strong></div></div>
           <div class="overview-item"><div class="overview-icon marker">▣</div><div><span>Метки считаны</span><strong id="marker-count">—</strong></div></div>

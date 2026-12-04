@@ -1,4 +1,5 @@
 # Limit the bandwidth of the RViz preview. Onboard algorithms receive original frames.
 /mapping_camera_preview:
   ros__parameters:
-    jpeg_quality: 65
+    jpeg_quality: 45
+    max_fps: 3.0

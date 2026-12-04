@@ -106,6 +106,9 @@ def generate_launch_description():
                 parameters=[{'max_height': ParameterValue(
                     LaunchConfiguration('max_scan_height'), value_type=float)}],
             )]
+        if IfCondition(LaunchConfiguration('bridge_record')).evaluate(context):
+            actions.append(Node(package='terrain', executable='bridge_record.py',
+                                arguments=[str(session)], output='screen'))
         return actions + [
             Node(package='terrain', executable='bridge_snapshot.py', output='screen',
                  arguments=['capture', str(session / 'cloud.npz')]),
@@ -176,6 +179,7 @@ def generate_launch_description():
         DeclareLaunchArgument('motors_serial_port', default_value='/dev/ttySTS'),
         DeclareLaunchArgument('replay', default_value='false'),
         DeclareLaunchArgument('terrain_session', default_value=''),
+        DeclareLaunchArgument('bridge_record', default_value='false'),
         DeclareLaunchArgument('sensor_mounts_file', default_value=''),
         DeclareLaunchArgument('mapping_frame', default_value='map'),
         DeclareLaunchArgument('mapping_topic', default_value='/map'),

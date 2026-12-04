@@ -144,6 +144,47 @@ class TestNavigationGoals(unittest.TestCase):
             "frame_id": "map", "x": 2.8, "y": 3.6, "yaw": 0.0
         })
 
+    def test_explicit_movable_requires_llm_correction(self):
+        client = LLMClient()
+        responses = iter([
+            '{"target_landmark_id":"river","search_strategy":"inspect_perimeter",'
+            '"reasoning":"Река","local_object_id":null}',
+            '{"target_landmark_id":"river","search_strategy":"inspect_perimeter",'
+            '"reasoning":"Бензовоз у реки","local_object_id":"tanker_truck"}',
+        ])
+        client._query_ollama = lambda _: next(responses)
+        result = client.interpret('Найдите бензовоз возле реки', use_fallback=False)
+        self.assertEqual(result.local_object_id, 'tanker_truck')
+        self.assertEqual(result.source, 'llm')
+
+    def test_explicit_bridge_anchor_corrects_wrong_llm_goals(self):
+        client = LLMClient()
+        responses = iter([
+            '{"target_landmark_id":"yellow_building","search_strategy":"inspect_perimeter",'
+            '"reasoning":"Мосты","local_object_id":"bus_stop"}',
+            '{"target_landmark_id":"bridges","search_strategy":"inspect_perimeter",'
+            '"reasoning":"Остановка у мостов","local_object_id":"bus_stop"}',
+        ])
+        client._query_ollama = lambda _: next(responses)
+        result = client.interpret('Автобусная остановка недалеко от мостов', use_fallback=False)
+        self.assertEqual(result.target_landmark_id, 'bridges')
+        self.assertEqual(result.local_object_id, 'bus_stop')
+        self.assertEqual(result.nav2_goals, default_nav2_goals('bridges', client.arena))
+
+    def test_conflicting_landmark_is_rejected_after_retry(self):
+        client = LLMClient()
+        wrong = ('{"target_landmark_id":"yellow_building","search_strategy":"inspect_perimeter",'
+                 '"reasoning":"Мосты","local_object_id":"bus_stop"}')
+        client._query_ollama = lambda _: wrong
+        with self.assertRaisesRegex(RuntimeError, 'ориентир, противоречащий'):
+            client.interpret('Автобусная остановка недалеко от мостов', use_fallback=False)
+
+    def test_multiple_missions_are_not_merged_into_one_route(self):
+        client = LLMClient()
+        with self.assertRaisesRegex(ValueError, 'одно задание'):
+            client.interpret('Обломки у жёлтого здания. Бензовоз у реки. '
+                             'Автобусная остановка у мостов.')
+
 
 class TestHeuristicFallback(unittest.TestCase):
     """Тестирование детерминированного эвристического fallback-парсера."""
@@ -175,9 +216,10 @@ class TestHeuristicFallback(unittest.TestCase):
                 self.assertTrue(result.is_valid())
                 self.assertGreater(result.confidence, 0.5)
 
-    def test_fallback_requires_llm_for_yellow_building_debris(self):
-        with self.assertRaisesRegex(ValueError, "требует распознавания локальной LLM"):
-            self.client.fallback_heuristic_parse("Пострадавший у обломков жёлтого здания")
+    def test_fallback_separates_yellow_building_from_movable_debris(self):
+        result = self.client.fallback_heuristic_parse("Пострадавший у обломков жёлтого здания")
+        self.assertEqual(result.target_landmark_id, 'yellow_building')
+        self.assertEqual(result.local_object_id, 'debris_pvc')
 
     def test_llm_treats_debris_as_movable_qualifier(self):
         answer = json.dumps(dict(
@@ -253,8 +295,8 @@ class TestOllamaLiveIntegration(unittest.TestCase):
             ('Пострадавший находится рядом с деревом,свалившимся на голубой дом.'
              'Продолжайте поиск пострадавшего рядом с упавшим деревом.', 'blue_building', 'fallen_tree'),
             ('Бензовоз возле жёлтого здания. Ищите человека рядом с ним.', 'yellow_building', 'tanker_truck'),
-            ('Пострадавший находится у обломков жёлтого здания.', 'yellow_building_debris', None),
-            ('Пострадавший у дерева возле остановки.', 'parking', 'fallen_tree'),
+            ('Пострадавший находится у обломков возле жёлтого здания.', 'yellow_building', 'debris_pvc'),
+            ('Пострадавший у упавшего дерева возле парковки.', 'parking', 'fallen_tree'),
             ('Пострадавший у бензовоза возле моста.', 'bridges', 'tanker_truck'),
             ('Не у реки, а у синего здания находится бензовоз с пострадавшим.', 'blue_building', 'tanker_truck'),
         ]

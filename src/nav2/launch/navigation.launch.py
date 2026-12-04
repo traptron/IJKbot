@@ -5,10 +5,11 @@ from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, GroupAction, SetEnvironmentVariable
 from launch.conditions import IfCondition, UnlessCondition
-from launch.substitutions import LaunchConfiguration
+from launch.substitutions import AndSubstitution, LaunchConfiguration, NotSubstitution
 from launch_ros.actions import Node
 from launch.substitution import Substitution
 from launch_ros.descriptions import ParameterFile
+from launch_ros.parameter_descriptions import ParameterValue
 
 try:
     from nav2_common.launch import RewrittenYaml
@@ -90,6 +91,7 @@ def generate_launch_description():
     initial_x = LaunchConfiguration('initial_x')
     initial_y = LaunchConfiguration('initial_y')
     initial_yaw = LaunchConfiguration('initial_yaw')
+    set_initial_pose = LaunchConfiguration('set_initial_pose')
 
     # Переопределение параметра yaml_filename в map_server на переданный аргумент map
     param_substitutions = {
@@ -151,7 +153,7 @@ def generate_launch_description():
             configured_params,
             {
                 'use_sim_time': use_sim_time,
-                'set_initial_pose': True,
+                'set_initial_pose': ParameterValue(set_initial_pose, value_type=bool),
                 'initial_pose.x': initial_x,
                 'initial_pose.y': initial_y,
                 'initial_pose.z': 0.0,
@@ -218,13 +220,16 @@ def generate_launch_description():
         remappings=[('goal_pose', LaunchConfiguration('goal_pose_topic'))]
     )
 
-    # Единый Lifecycle Manager: управляет последовательным поднятием всего стека.
+    # При автоматическом задании позы единый Lifecycle Manager поднимает весь стек.
     # Последовательность строго определена:
     # 1. map_server (загружает статическую карту)
     # 2. amcl (подключается к карте и начинает публиковать TF map -> odom)
     # 3. controller_server, velocity_smoother, planner_server, behavior_server, bt_navigator
-    # Благодаря единому менеджеру, global_costmap в planner_server никогда не падает по таймауту ожидания TF map!
-    
+    # При ручном задании позы контроллер ждёт фактического появления TF map.
+    wait_for_pose = AndSubstitution(use_amcl, AndSubstitution(autostart, NotSubstitution(set_initial_pose)))
+    navigation_nodes = [
+        'controller_server', 'velocity_smoother', 'planner_server', 'behavior_server', 'bt_navigator',
+    ]
     lifecycle_manager_amcl = Node(
         package='nav2_lifecycle_manager',
         executable='lifecycle_manager',
@@ -233,19 +238,29 @@ def generate_launch_description():
         parameters=[{
             'use_sim_time': use_sim_time,
             'autostart': autostart,
-            'node_names': [
-                'map_server',
-                'amcl',
-                'controller_server',
-                'velocity_smoother',
-                'planner_server',
-                'behavior_server',
-                'bt_navigator'
-            ],
+            'node_names': ['map_server', 'amcl', *navigation_nodes],
             'bond_timeout': 30.0,
             'attempt_respawn_reconnection': True
         }],
-        condition=IfCondition(use_amcl)
+        condition=IfCondition(AndSubstitution(use_amcl, NotSubstitution(wait_for_pose)))
+    )
+
+    manual_pose_startup = GroupAction(
+        condition=IfCondition(wait_for_pose),
+        actions=[
+            Node(package='nav2_lifecycle_manager', executable='lifecycle_manager',
+                 name='lifecycle_manager_localization', output='screen', parameters=[{
+                     'use_sim_time': use_sim_time, 'autostart': True, 'node_names': ['map_server', 'amcl'],
+                     'bond_timeout': 30., 'attempt_respawn_reconnection': True,
+                 }]),
+            Node(package='nav2_lifecycle_manager', executable='lifecycle_manager',
+                 name='lifecycle_manager_navigation', output='screen', parameters=[{
+                     'use_sim_time': use_sim_time, 'autostart': False, 'node_names': navigation_nodes,
+                     'bond_timeout': 30., 'attempt_respawn_reconnection': True,
+                 }]),
+            Node(package='nav2', executable='start_after_localization.py', output='screen',
+                 parameters=[{'use_sim_time': use_sim_time}]),
+        ],
     )
 
     lifecycle_manager_odom = Node(
@@ -274,7 +289,8 @@ def generate_launch_description():
         condition=IfCondition(use_localization),
         actions=[
             lifecycle_manager_amcl,
-            lifecycle_manager_odom
+            lifecycle_manager_odom,
+            manual_pose_startup,
         ]
     )
 
@@ -327,6 +343,7 @@ def generate_launch_description():
         declare_use_sim_time,
         declare_params_file,
         declare_map,
+        DeclareLaunchArgument('set_initial_pose', default_value='true'),
         declare_autostart,
         declare_use_localization,
         declare_use_amcl,

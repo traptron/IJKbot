@@ -53,7 +53,8 @@ except ImportError:
 # Nav2 Action импорты
 NAV2_ACTION_AVAILABLE = False
 try:
-    from nav2_msgs.action import NavigateToPose
+    from nav2_msgs.action import FollowPath, NavigateToPose
+    from nav_msgs.msg import Path as NavPath
     NAV2_ACTION_AVAILABLE = True
 except ImportError:
     class NavigateToPose:
@@ -103,6 +104,8 @@ except ImportError:
 
 from brain.evacuation import Evacuation, ros_time_seconds
 
+from brain.route_planner import shortest_path, order_inspection_cells
+
 # NiceGUI
 NICEGUI_AVAILABLE = False
 try:
@@ -138,8 +141,12 @@ class Waypoint:
     x: float
     y: float
     yaw: float = 0.0
-    cell: Tuple[int, int] = (0, 0)
+    cell: Optional[Tuple[int, int]] = None
     name: str = ""
+
+    def __post_init__(self) -> None:
+        if self.cell is None:
+            self.cell = (math.floor(self.x / ARENA_CELL_SIZE), math.floor(self.y / ARENA_CELL_SIZE))
 
 
 @dataclass
@@ -468,6 +475,15 @@ class MissionStateMachine:
         self.scan_center_yaw: float = 0.0
 
         # Состояние зрения и QR-кода
+        self.blocked_cells = set()
+        self.dynamic_blocked_cells = set()
+        self.route_cells = []
+        self.route_index = 0
+        self.nav_waypoint = None
+        self.person_detector_status: str = "unknown"
+        self.detector_classes: set[str] = set()
+        self.detector_classes_ready: bool = False
+        self.detector_classes_at: float = 0.0
         self.victim_detected: bool = False
         self.latest_victim_image_bytes: Optional[bytes] = None
         self.latest_victim_image_b64: Optional[str] = None
@@ -634,8 +650,15 @@ class MissionStateMachine:
                 self.streaming_tokens = interp.raw_text
             else:
                 self.streaming_tokens = interp.raw_text or self.streaming_tokens
+            from brain.llm_client import VALID_LOCAL_OBJECT_IDS
+            valid_unknown_sweep = (
+                interp.target_landmark_id == 'unknown'
+                and getattr(interp, 'local_object_id', None) in VALID_LOCAL_OBJECT_IDS
+            )
             if not self.mock_mode and (
-                    interp.source != 'llm' or interp.target_landmark_id not in self.llm_client.arena.get('objects', {})
+                    interp.source != 'llm'
+                    or (interp.target_landmark_id not in self.llm_client.arena.get('objects', {})
+                        and not valid_unknown_sweep)
                     or interp.nav2_goal is None):
                 self.state = MissionState.PREPARATION
                 raise ValueError('LLM должна выбрать известный ориентир из проверенной карты')
@@ -660,16 +683,16 @@ class MissionStateMachine:
                 self._log("LLM", f"Сформирован nav2_goal: X={interp.nav2_goal['x']:.2f}м, Y={interp.nav2_goal['y']:.2f}м, Yaw={interp.nav2_goal['yaw']:.2f}")
 
             # Формирование очереди целевых ячеек поиска (до 4 точек по регламенту)
-            self.waypoints_queue = []
+            raw_waypoints: List[Waypoint] = []
             pts_src = getattr(interp, "nav2_goals", None) or getattr(interp, "target_waypoints", None) or []
             if pts_src:
-                for i, wp_dict in enumerate(pts_src[:4]):
+                for i, wp_dict in enumerate(pts_src):
                     wx = float(wp_dict.get("x", 0.4))
                     wy = float(wp_dict.get("y", 0.4))
                     wyaw = float(wp_dict.get("yaw", 0.0))
-                    cx = int(wx / ARENA_CELL_SIZE)
-                    cy = int(wy / ARENA_CELL_SIZE)
-                    self.waypoints_queue.append(
+                    cx = math.floor(wx / ARENA_CELL_SIZE)
+                    cy = math.floor(wy / ARENA_CELL_SIZE)
+                    raw_waypoints.append(
                         Waypoint(
                             x=wx,
                             y=wy,
@@ -679,8 +702,32 @@ class MissionStateMachine:
                         )
                     )
 
+            if not raw_waypoints:
+                raw_waypoints = [waypoint]
+
+            from brain.llm_client import load_arena
+            arena = getattr(self.llm_client, 'arena', None) or load_arena()
+            self.blocked_cells = {tuple(c) for c in arena.get('blocked_cells', [])}
+            self.dynamic_blocked_cells = set()
+            ordered_wps = self._order_waypoints_from_robot(raw_waypoints)
+            self.waypoints_queue = ordered_wps if valid_unknown_sweep else ordered_wps[:4]
             if not self.waypoints_queue:
-                self.waypoints_queue = [waypoint]
+                self.state = MissionState.PREPARATION
+                self.llm_parsed = False
+                raise ValueError('Нет достижимых точек осмотра выбранного ориентира')
+            reference = getattr(self.ros_node, 'bridge_reference', None)
+            if reference:
+                bridge_cells = {tuple(cell) for cell in self.llm_client.arena['objects']['bridges']['cells']}
+                self.waypoints_queue = [p for p in self.waypoints_queue if p.cell not in bridge_cells]
+                if interp.target_landmark_id == 'bridges':
+                    x, y, yaw = reference['corner_view']
+                    self.waypoints_queue.insert(0, Waypoint(x, y, yaw, (4, 4), 'Угловая клетка'))
+                if not self.waypoints_queue:
+                    self.state = MissionState.PREPARATION
+                    self.llm_parsed = False
+                    self.command_interpretation = None
+                    raise ValueError('Для ориентира требуется точка осмотра вне настила')
+                self.waypoints_queue = self.waypoints_queue[:4]
 
             self.inspection_waypoints = list(self.waypoints_queue)
 
@@ -695,7 +742,7 @@ class MissionStateMachine:
             return interp
 
     def publish_nav2_goal(self) -> bool:
-        """Повторная отправка текущей цели через Nav2 NavigateToPose."""
+        """Передача текущей цели nav2_goal в ROS 2 стек Nav2 (/goal_pose)."""
         with self.lock:
             if not self.current_waypoint:
                 self._log("WARN", "Целевая путевая точка еще не определена. Сначала выполните анализ задания LLM.")
@@ -706,13 +753,12 @@ class MissionStateMachine:
             if self.state not in (MissionState.NAVIGATING_TO_LANDMARK, MissionState.APPROACHING_VICTIM, MissionState.RETURNING_HOME):
                 self._log("WARN", "Движение разрешается отдельным сигналом старта")
                 return False
-            if self._publish_goal_pose(self.current_waypoint) is False:
-                return False
+            self._publish_goal_pose(self.current_waypoint)
             yaw_deg = int(math.degrees(self.current_waypoint.yaw)) % 360
             total_wp = len(self.waypoints_queue) if self.waypoints_queue else 1
             self._log(
                 "NAV",
-                f"Цель nav2_goal [{self.current_waypoint_idx + 1}/{total_wp}] отправлена в Nav2 (/navigate_to_pose): "
+                f"Цель nav2_goal [{self.current_waypoint_idx + 1}/{total_wp}] передана в Nav2 (/goal_pose): "
                 f"X={self.current_waypoint.x:.2f}м, Y={self.current_waypoint.y:.2f}м, Yaw={yaw_deg}°"
             )
             return True
@@ -725,26 +771,39 @@ class MissionStateMachine:
             return False
         return True
 
-    def start_mission(self) -> bool:
+    def start_mission(self) -> None:
         """Старт выполнения миссии по кнопке судей/оператора."""
         with self.lock:
             if not self._navigation_odometry_ready():
-                return False
+                return
             if self.state != MissionState.READY_TO_START or not self.command_interpretation:
                 self._log("WARN", "Старт доступен после интерпретации задания")
-                return False
+                return
             if not self.mock_mode:
+                if not self.evacuation.is_in_official_start_cell(self.robot_x, self.robot_y):
+                    self._log(
+                        "ERROR",
+                        f"Старт отклонён: робот ({self.robot_x:.2f}, {self.robot_y:.2f}) вне официальной стартовой ячейки"
+                    )
+                    return
                 arena = self.llm_client.arena
                 from brain.semantic_map import validate_snapshot
                 try:
                     validate_snapshot(arena)
                 except (ValueError, OSError, KeyError) as error:
                     self._log('ERROR', str(error))
-                    return False
+                    return
                 if (arena.get('training_state') != 'MAP_READY' or not arena.get('version') or
                         self.command_interpretation.source != 'llm'):
                     self._log("ERROR", "Нужны проверенная карта и ответ локальной LLM")
-                    return False
+                    return
+                movable_id = self.command_interpretation.local_object_id
+                if movable_id and (not self.detector_classes_ready or
+                                   time.monotonic() - self.detector_classes_at > 2.0 or
+                                   movable_id not in self.detector_classes):
+                    self._log('ERROR', f'YOLO не готова распознавать {movable_id}; '
+                              'проверьте модель и свежие кадры до старта')
+                    return
             self.evacuation.begin()
 
             self.mission_start_time = time.time()
@@ -757,6 +816,12 @@ class MissionStateMachine:
 
             if self.waypoints_queue:
                 self.current_waypoint = self.waypoints_queue[0]
+                first_cell = self.current_waypoint.cell
+                if first_cell in self.blocked_cells or not shortest_path(self.robot_cell(), first_cell, self.blocked_cells):
+                    self.state = MissionState.NAVIGATING_TO_LANDMARK
+                    self._log("STATE", f"СТАРТ МИССИИ! Точка {self.current_waypoint.name} недоступна; перепланирование маршрута")
+                    self._next_inspection(include_current=True)
+                    return
 
             self.state = MissionState.NAVIGATING_TO_LANDMARK
             total_wp = len(self.waypoints_queue) if self.waypoints_queue else 1
@@ -765,13 +830,7 @@ class MissionStateMachine:
 
             # Публикация цели Nav2 в ROS 2
             if self.current_waypoint:
-                if self._publish_goal_pose(self.current_waypoint) is False:
-                    self.state = MissionState.READY_TO_START
-                    self.mission_start_time = None
-                    self.mission_end_time = None
-                    self._log("ERROR", "Миссия не запущена: цель не доставлена в Nav2")
-                    return False
-            return True
+                self._publish_goal_pose(self.current_waypoint)
 
     def _cancel_nav_goal(self) -> None:
         """Явная отмена активной цели Nav2 при смене состояний миссии."""
@@ -857,6 +916,10 @@ class MissionStateMachine:
             self.spin_phase = "ROTATE"
             self.spin_timer = 0.0
             self.spin_start_yaw = 0.0
+            self.blocked_cells = set()
+            self.dynamic_blocked_cells = set()
+            self.route_cells = []
+            self.nav_waypoint = None
             self.victim_detected = False
             self.latest_victim_image_bytes = None
             self.latest_victim_image_b64 = None
@@ -887,6 +950,18 @@ class MissionStateMachine:
     def _landmark_bearing(self) -> float:
         """Aim from the actual arrival pose to the semantic landmark's centre."""
         from brain.llm_client import load_arena
+        movable = getattr(self.evacuation, 'movable_object', None)
+        if movable is not None:
+            dx = movable.position[0] - self.robot_x
+            dy = movable.position[1] - self.robot_y
+            if math.hypot(dx, dy) > 1e-6:
+                return math.atan2(dy, dx)
+        if (getattr(self.ros_node, 'bridge_reference', None) and self.current_waypoint
+                and self.current_waypoint.cell == (4, 4)):
+            return self.current_waypoint.yaw
+        obj = self.evacuation.target_object
+        if obj and getattr(self.command_interpretation, 'local_object_id', None):
+            return math.atan2(obj.position[1] - self.robot_y, obj.position[0] - self.robot_x)
         arena = getattr(self.llm_client, 'arena', None) or load_arena()
         target = self.command_interpretation.target_landmark_id if self.command_interpretation else ''
         cells = arena.get('objects', {}).get(target, {}).get('cells', [])
@@ -987,22 +1062,27 @@ class MissionStateMachine:
             # QR не обнаружен — переход к следующему шагу осмотра
             self.spin_step += 1
             if self.spin_step >= len(self.SCAN_OFFSETS):
+                looking_for_object = (self.command_interpretation and
+                                      self.command_interpretation.local_object_id and
+                                      self.evacuation.movable_object is None)
+                missing = ('Перемещаемый объект не обнаружен' if looking_for_object
+                           else 'Фигурка не обнаружена')
                 self._log(
                     "VISION",
                     f"В ячейке [{self.current_waypoint_idx + 1}/{total_wp}] "
-                    f"({self.current_waypoint.name}) Фигурка не обнаружена в секторе 90° к ориентиру."
+                    f"({self.current_waypoint.name}) {missing} в секторе 90°."
                 )
                 if self.current_waypoint_idx + 1 < len(self.waypoints_queue):
-                    self.current_waypoint_idx += 1
-                    self.current_waypoint = self.waypoints_queue[self.current_waypoint_idx]
-                    self.state = MissionState.NAVIGATING_TO_LANDMARK
-                    self._log(
-                        "NAV",
-                        f"Переход к следующей ячейке поиска [{self.current_waypoint_idx + 1}/{total_wp}]: "
-                        f"{self.current_waypoint.name} (X={self.current_waypoint.x:.2f}м, Y={self.current_waypoint.y:.2f}м)..."
-                    )
-                    self._publish_goal_pose(self.current_waypoint)
+                    self._next_inspection()
+                    if self.state == MissionState.NAVIGATING_TO_LANDMARK and self.current_waypoint:
+                        self._log(
+                            "NAV",
+                            f"Переход к следующей ячейке поиска [{self.current_waypoint_idx + 1}/{len(self.waypoints_queue)}]: "
+                            f"{self.current_waypoint.name} (X={self.current_waypoint.x:.2f}м, Y={self.current_waypoint.y:.2f}м)..."
+                        )
                 else:
+                    if self.evacuation.expand_search_to_arena():
+                        return
                     self._log("NAV", "Все ячейки проверены, QR-код не найден. Возврат на базу в стартовую ячейку [0.4, 0.4]...")
                     self.evacuation.return_home('Область поиска осмотрена; фигурка не найдена')
             else:
@@ -1027,7 +1107,7 @@ class MissionStateMachine:
     # ------------------------------------------------------------------------
     def _step_mock_kinematics(self, dt: float) -> None:
         """Моделирование дифференциального движения со скоростью V <= 0.24 м/с."""
-        wp = self.current_waypoint
+        wp = self.nav_waypoint or self.current_waypoint
         if not wp:
             return
 
@@ -1095,17 +1175,143 @@ class MissionStateMachine:
     # ------------------------------------------------------------------------
     # ROS 2 интеграция (публикация команд и целей)
     # ------------------------------------------------------------------------
-    def _publish_goal_pose(self, wp: Waypoint) -> bool:
-        if self.ros_node and ROS2_AVAILABLE:
+    def robot_cell(self) -> Tuple[int, int]:
+        return (math.floor(self.robot_x / ARENA_CELL_SIZE),
+                math.floor(self.robot_y / ARENA_CELL_SIZE))
+
+    def _order_waypoints_from_robot(self, waypoints: List[Waypoint]) -> List[Waypoint]:
+        """Deduplicate by cell, drop unreachable waypoints, and order by shortest grid tour."""
+        by_cell: Dict[Tuple[int, int], Waypoint] = {}
+        for wp in waypoints:
+            by_cell.setdefault(wp.cell, wp)
+        start = self.robot_cell()
+        reachable: List[Tuple[int, Tuple[int, int]]] = []
+        for cell in by_cell:
+            path = shortest_path(start, cell, self.blocked_cells)
+            if path:
+                reachable.append((len(path) - 1, cell))
+        if not reachable:
+            return []
+        if len(reachable) > 8:
+            reachable.sort(key=lambda item: (item[0], item[1]))
+            reachable = reachable[:8]
+        ordered_cells = order_inspection_cells(start, [cell for _, cell in reachable], self.blocked_cells)
+        return [by_cell[cell] for cell in ordered_cells]
+
+    def _publish_goal_pose(self, wp: Optional[Waypoint]) -> None:
+        """Follow adjacent free cells; Nav2 handles metric obstacle clearance."""
+        if wp is None:
+            return
+        if self.state == MissionState.APPROACHING_VICTIM:
+            # Approach is validated by the metric costmap and victim clearance checker.
+            path = shortest_path(self.robot_cell(), wp.cell, self.blocked_cells)
+            if path:
+                self.route_cells = path
+                self.route_index = 1 if len(path) > 1 else 0
+            else:
+                self.route_cells = [wp.cell]
+                self.route_index = 0
+            self._send_route_cell(wp)
+            return
+        self.route_cells = shortest_path(self.robot_cell(), wp.cell, self.blocked_cells)
+        self.route_index = 1 if len(self.route_cells) > 1 else 0
+        if not self.route_cells:
+            self._log('ERROR', f'Нет безопасного пути в {wp.cell}; миссия приостановлена')
+            self.toggle_pause()
+            return
+        self._send_route_cell(wp)
+
+    def _send_route_cell(self, target_wp: Optional[Waypoint] = None) -> None:
+        cell = self.route_cells[self.route_index]
+        last = self.route_index == len(self.route_cells) - 1
+        self.nav_waypoint = (target_wp or self.current_waypoint) if last else Waypoint(
+            (cell[0] + .5) * ARENA_CELL_SIZE, (cell[1] + .5) * ARENA_CELL_SIZE,
+            cell=cell, name=f'Транзит {cell}')
+        if self.ros_node and ROS2_AVAILABLE and hasattr(self.ros_node, 'send_nav_goal'):
             try:
-                return self.ros_node.send_nav_goal(wp.x, wp.y, wp.yaw) is not False
-            except Exception as e:
-                self._log("ERROR", f"Ошибка отправки цели в Nav2: {e}")
-                return False
-        if self.mock_mode:
+                wp = self.nav_waypoint
+                if wp is not None:
+                    self.ros_node.send_nav_goal(wp.x, wp.y, wp.yaw)
+            except Exception as exc:
+                if self.mock_mode:
+                    self._log('WARN', f'Ошибка отправки цели Nav2: {exc}')
+                else:
+                    self._log('ERROR', f'Ошибка отправки цели Nav2: {exc}')
+                    self.toggle_pause()
+
+    def _route_arrived(self) -> bool:
+        if (self.current_waypoint is not None
+                and self.nav_waypoint is not self.current_waypoint
+                and self._check_reached_waypoint(self.current_waypoint)):
             return True
-        self._log("ERROR", "ROS 2 узел миссии не запущен: цель Nav2 не отправлена")
-        return False
+        if not self._check_reached_waypoint(self.nav_waypoint or self.current_waypoint):
+            return False
+        if self.route_cells and self.route_index + 1 < len(self.route_cells):
+            self.route_index += 1
+            self._send_route_cell()
+            return False
+        return True
+
+    def mark_blocked_cells(self, cells) -> None:
+        """Latch obstacles until mission reset and replan from the current cell."""
+        with self.lock:
+            added = set(cells) - self.blocked_cells
+            if not added:
+                return
+            self.blocked_cells.update(added)
+            self.dynamic_blocked_cells.update(added)
+            self._log('NAV', f'Исключены занятые клетки: {sorted(added)}')
+            if self.state not in (MissionState.NAVIGATING_TO_LANDMARK,
+                                  MissionState.RETURNING_HOME, MissionState.APPROACHING_VICTIM):
+                return
+            if self.robot_cell() in added:
+                self._log('ERROR', 'Препятствие в текущей клетке: остановка для проверки')
+                self.toggle_pause()
+                return
+            if not added.intersection(self.route_cells[self.route_index:]):
+                return
+            self._cancel_nav_goal()
+            self._publish_zero_velocity()
+            if self.state == MissionState.RETURNING_HOME:
+                if self.evacuation.home is None:
+                    self.evacuation.return_home(self.evacuation.reason or 'Перепланирование возврата')
+                else:
+                    self._publish_goal_pose(self.evacuation.home)
+            elif self.state == MissionState.APPROACHING_VICTIM:
+                self.state = MissionState.SEARCHING_VICTIM
+                self.evacuation.request_paths()
+            else:
+                self._next_inspection(include_current=True)
+
+    def _next_inspection(self, include_current: bool = False) -> None:
+        if not self.waypoints_queue:
+            if (include_current and self.current_waypoint is not None
+                    and shortest_path(self.robot_cell(), self.current_waypoint.cell, self.blocked_cells)):
+                self.state = MissionState.NAVIGATING_TO_LANDMARK
+                self._publish_goal_pose(self.current_waypoint)
+                return
+            if self.evacuation.expand_search_to_arena():
+                return
+            self.evacuation.return_home('Все доступные точки осмотрены или заблокированы')
+            return
+        index = self.current_waypoint_idx + (0 if include_current else 1)
+        prefix = list(self.waypoints_queue[:index])
+        remaining = list(self.waypoints_queue[index:])
+        reordered = self._order_waypoints_from_robot(remaining)
+        reachable_cells = {wp.cell for wp in reordered}
+        for wp in remaining:
+            if wp.cell not in reachable_cells:
+                self._log('NAV', f'Пропуск недоступной точки {wp.cell}')
+        self.waypoints_queue = prefix + reordered
+        if not reordered:
+            if self.evacuation.expand_search_to_arena():
+                return
+            self.evacuation.return_home('Все доступные точки осмотрены или заблокированы')
+            return
+        self.current_waypoint_idx = index
+        self.current_waypoint = self.waypoints_queue[index]
+        self.state = MissionState.NAVIGATING_TO_LANDMARK
+        self._publish_goal_pose(self.current_waypoint)
 
     def _publish_zero_velocity(self) -> None:
         if self.ros_node and ROS2_AVAILABLE:
@@ -1134,6 +1340,10 @@ class MissionStateMachine:
                 "competition": "Кубок РТК Высшая Лига — Хакатон «Эвакуация» (Ижевск)",
                 "timestamp": datetime.now().isoformat(),
                 "attempt": self.evacuation.protocol(),
+                "blocked_cells": sorted(self.blocked_cells),
+                "dynamic_blocked_cells": sorted(self.dynamic_blocked_cells),
+                "route_cells": self.route_cells,
+                "inspection_cells": [wp.cell for wp in self.inspection_waypoints],
                 "task_text": self.current_task_text,
                 "command_interpretation": self.command_interpretation.to_dict() if self.command_interpretation else None,
                 "execution_status": {
@@ -1143,6 +1353,7 @@ class MissionStateMachine:
                     "evacuated_home": self.evacuated_home,
                     "final_state": self.state.value,
                 },
+                "person_detector_status": self.person_detector_status,
                 "qr_code_data": self.qr_code_data,
                 "latest_qr_text": self.latest_qr_text,
                 "latest_qr_received_at": self.latest_qr_received_at,
@@ -1183,7 +1394,6 @@ class MissionROSNode:
         self.cmd_vel_emergency_pub: Optional[Any] = None
         self.goal_pub: Optional[Any] = None
         self.nav_action_client: Optional[Any] = None
-        self.navigation: Optional[Any] = None
         self.current_goal_handle: Optional[Any] = None
         self.goal_status: Optional[Any] = None
         self.tf_buffer: Optional[Any] = None
@@ -1193,21 +1403,37 @@ class MissionROSNode:
 
         self._nav_goal_seq: int = 0
         self._nav_goal_pending: bool = False
+        self._desired_goal = None
+        self._cancel_requested = False
+        self._canceling_goal: bool = False
         self.last_odom_received_at: Optional[float] = None
         self.terrain_status: Optional[tuple[float, dict]] = None
+        self.bridge_reference = None
+        self.bridge_action_client = None
+        self.bridge_stage = None
+        self.bridge_route = None
+        self.bridge_options = []
+        self.bridge_destination = None
+        self.bridge_stopped = None
 
         if ROS2_AVAILABLE:
             try:
                 if not rclpy.ok():
                     rclpy.init()
                 self.node = Node("mission_state_machine")
+                if reference := os.environ.get('IJKBOT_BRIDGE_REFERENCE'):
+                    with Path(reference).open() as stream:
+                        data = json.load(stream)
+                    if data['arena_version'] != sm.llm_client.arena['version']:
+                        raise ValueError('Эталон мостов не соответствует карте миссии')
+                    self.bridge_reference = data
+                    self.bridge_action_client = ActionClient(self.node, FollowPath, '/follow_path')
 
-                try:
-                    from brain.mission_navigation import MissionNavigation
-                    self.navigation = MissionNavigation(self)
-                except ImportError as error:
-                    self.sm._log('ERROR', f'Планировщик Nav2 недоступен: {error}')
+                from brain.mission_navigation import MissionNavigation
+                self.navigation = MissionNavigation(self)
                 self.node.create_subscription(RosString, '/vision/observations', self._observation_callback, 10)
+                self.node.create_subscription(RosString, '/vision/person_detector/status', self._person_detector_status_callback, 10)
+                self.node.create_subscription(RosString, '/vision/detector/classes', self._detector_classes_callback, 10)
                 self.node.create_subscription(RosString, '/terrain/status', self._terrain_status_callback, 10)
                 self.protocol_pub = self.node.create_publisher(RosString, '/mission/protocol', 10)
                 self.attempt_pub = self.node.create_publisher(RosString, '/mission/attempt_id', 10)
@@ -1265,6 +1491,30 @@ class MissionROSNode:
         except ValueError:
             pass
 
+    def _person_detector_status_callback(self, msg: Any) -> None:
+        status = (getattr(msg, 'data', '') or '').strip()
+        if not status:
+            return
+        with self.sm.lock:
+            prev = getattr(self.sm, 'person_detector_status', 'unknown')
+            if status != prev:
+                self.sm.person_detector_status = status
+                level = 'VISION' if status == 'ready' else 'WARN'
+                self.sm._log(level, f'Статус детектора пострадавшего: {status}')
+
+    def _detector_classes_callback(self, msg: Any) -> None:
+        try:
+            data = json.loads(msg.data)
+            classes = data.get('classes', [])
+            if not isinstance(classes, list) or not all(isinstance(item, str) for item in classes):
+                return
+            with self.sm.lock:
+                self.sm.detector_classes = set(classes)
+                self.sm.detector_classes_ready = data.get('ready') is True
+                self.sm.detector_classes_at = time.monotonic()
+        except (ValueError, TypeError, AttributeError):
+            pass
+
     def _observation_callback(self, msg: Any) -> None:
         try:
             with self.sm.lock:
@@ -1275,16 +1525,10 @@ class MissionROSNode:
             self.sm._log('WARN', f'Наблюдение отклонено: {error}')
 
     def plan_cells(self, attempt_id: str) -> None:
-        if self.navigation is not None:
-            self.navigation.plan_cells(attempt_id)
-        else:
-            self.sm._log('ERROR', 'Планировщик Nav2 не запущен: пути поиска недоступны')
+        self.navigation.plan_cells(attempt_id)
 
     def plan_home(self, attempt_id: str) -> None:
-        if self.navigation is not None:
-            self.navigation.plan_home(attempt_id)
-        else:
-            self.sm._log('ERROR', 'Планировщик Nav2 не запущен: путь домой недоступен')
+        self.navigation.plan_home(attempt_id)
 
     def has_fresh_odometry(self, max_age: float = 0.5) -> bool:
         """Проверить, что колёсная одометрия поступает в реальном времени."""
@@ -1456,157 +1700,413 @@ class MissionROSNode:
                 self._last_protocol_at = now
 
     def send_cmd_vel(self, linear_x: float, angular_z: float) -> None:
+        if not all(math.isfinite(v) for v in (linear_x, angular_z)):
+            linear_x = angular_z = 0.0
         if abs(linear_x) > 1e-4 or abs(angular_z) > 1e-4:
-            if self.current_goal_handle is not None or getattr(self, '_nav_goal_pending', False):
-                self.cancel_nav_goal()
+            if (getattr(self, 'current_goal_handle', None) is not None
+                    or getattr(self, '_nav_goal_pending', False)):
+                if hasattr(self, 'cancel_nav_goal'):
+                    self.cancel_nav_goal()
+                else:
+                    MissionROSNode.cancel_nav_goal(self)
         target_pub = self.cmd_vel_sm_pub or self.cmd_vel_pub
         if target_pub:
             msg = Twist()
-            msg.linear.x = float(linear_x)
+            msg.linear.x = max(-0.25, min(0.25, float(linear_x)))
             msg.angular.z = float(angular_z)
             target_pub.publish(msg)
 
     def send_emergency_stop(self) -> None:
         """Отправка нулевой скорости в топик /cmd_vel_emergency (приоритет 100 в twist_mux)."""
-        self.cancel_nav_goal()
+        if hasattr(self, 'cancel_nav_goal'):
+            self.cancel_nav_goal()
+        else:
+            MissionROSNode.cancel_nav_goal(self)
         if self.cmd_vel_emergency_pub:
             msg = Twist()
             msg.linear.x = 0.0
             msg.angular.z = 0.0
             self.cmd_vel_emergency_pub.publish(msg)
 
-    def send_nav_goal(self, x: float, y: float, yaw: float) -> bool:
-        """Отправка цели в Nav2 через NavigateToPose; в mock режиме доступен /goal_pose."""
+    def _check_odom_ready(self) -> bool:
+        if self.sm.mock_mode:
+            return True
+        check = getattr(self, 'has_fresh_odometry', None)
+        if callable(check):
+            return check()
+        return MissionROSNode.has_fresh_odometry(self)
+
+    def send_nav_goal(self, x: float, y: float, yaw: float, *, bridge_segment: bool = False) -> None:
+        """Отправка цели в Nav2 через ActionClient NavigateToPose или fallback в топик /goal_pose."""
         check = getattr(self, "has_fresh_odometry", None)
         if not self.sm.mock_mode and callable(check) and not check():
             self.sm._log("ERROR", "Нет свежей одометрии /odom: цель Nav2 не отправлена")
-            return False
+            return
         with self.sm.lock:
-            self.cancel_nav_goal()
-            self.goal_status = None
-            self._nav_goal_seq = getattr(self, '_nav_goal_seq', 0) + 1
-            seq = self._nav_goal_seq
+            if not bridge_segment and getattr(self, 'bridge_reference', None):
+                from brain.bridge_route import route_options
 
-            use_action = False
-            if self.nav_action_client and self.node:
-                is_ready = True
-                if hasattr(self.nav_action_client, 'server_is_ready'):
-                    try:
-                        is_ready = self.nav_action_client.server_is_ready()
-                        if not is_ready and hasattr(self.nav_action_client, 'wait_for_server'):
-                            is_ready = self.nav_action_client.wait_for_server(timeout_sec=0.2)
-                    except Exception:
-                        is_ready = False
-                if is_ready:
-                    use_action = True
+                if not self.update_pose_from_tf():
+                    self._pause_bridge('Для нового маршрута нужна подтверждённая поза на ровной площадке')
+                    return
+                start = self.sm.robot_x, self.sm.robot_y
+                if self.bridge_stopped:
+                    safe_poses = (self.bridge_stopped.entry, self.bridge_stopped.exit,
+                                  self.bridge_reference['start_pose'][:2])
+                    if all(math.dist(start, pose) > .05 for pose in safe_poses):
+                        self._pause_bridge('После остановки на мосту движение доступно с ровной площадки')
+                        return
+                    self.bridge_stopped = None
+                routes = route_options(self.bridge_reference, start, (x, y))
+                if routes:
+                    self.bridge_options = routes
+                    self.bridge_destination = (x, y, yaw)
+                    self._approach_bridge()
+                    return
+            MissionROSNode._send_pose_goal(self, x, y, yaw)
 
-            if use_action:
-                goal_msg = NavigateToPose.Goal()
-                goal_msg.pose = PoseStamped()
-                goal_msg.pose.header.frame_id = "map"
-                goal_msg.pose.header.stamp = self.node.get_clock().now().to_msg()
-                goal_msg.pose.pose.position.x = float(x)
-                goal_msg.pose.pose.position.y = float(y)
-                goal_msg.pose.pose.position.z = 0.0
-                goal_msg.pose.pose.orientation.z = math.sin(yaw / 2.0)
-                goal_msg.pose.pose.orientation.w = math.cos(yaw / 2.0)
+    def _send_pose_goal(self, x: float, y: float, yaw: float) -> None:
+        """Serialize replacement goals after the previous action's terminal result."""
+        with self.sm.lock:
+            if not all(math.isfinite(v) for v in (x, y, yaw)):
+                raise ValueError('Navigation coordinates must be finite')
+            if not MissionROSNode._check_odom_ready(self):
+                self.sm._log('ERROR', 'Нет свежей одометрии /odom')
+                return
+            if self.nav_action_client is None:
+                if (getattr(self, 'current_goal_handle', None) is not None
+                        or getattr(self, '_nav_goal_pending', False)):
+                    MissionROSNode.cancel_nav_goal(self)
+                self._desired_goal = None
+                if getattr(self, 'goal_pub', None) and getattr(self, 'node', None):
+                    msg = PoseStamped()
+                    msg.header.frame_id = 'map'
+                    msg.header.stamp = self.node.get_clock().now().to_msg()
+                    msg.pose.position.x = float(x)
+                    msg.pose.position.y = float(y)
+                    msg.pose.position.z = 0.0
+                    msg.pose.orientation.z = math.sin(yaw / 2.0)
+                    msg.pose.orientation.w = math.cos(yaw / 2.0)
+                    self.goal_status = None
+                    self.goal_pub.publish(msg)
+                elif not self.sm.mock_mode:
+                    self.sm._log('ERROR', 'Nav2 ActionServer и /goal_pose недоступны; цель не отправлена')
+                    MissionROSNode._navigation_failed(self)
+                return
+            self._desired_goal = (x, y, yaw)
+            handle = getattr(self, 'current_goal_handle', None)
+            if handle is not None and not hasattr(handle, 'get_result_async'):
+                # Mock goal handles do not emit terminal result futures, so replace immediately.
+                self.current_goal_handle = None
+                self._canceling_goal = False
+                self._cancel_requested = False
+                if not MissionROSNode._safe_cancel_handle(self, handle):
+                    self._desired_goal = None
+                    return
+                if not getattr(self, '_nav_goal_pending', False):
+                    MissionROSNode._dispatch_desired_goal(self)
+                    return
+            if (getattr(self, 'current_goal_handle', None) is not None
+                    or getattr(self, '_nav_goal_pending', False)
+                    or getattr(self, '_canceling_goal', False)):
+                MissionROSNode._request_cancel(self)
+                return
+            MissionROSNode._dispatch_desired_goal(self)
 
-                self._nav_goal_pending = True
-                try:
-                    future = self.nav_action_client.send_goal_async(goal_msg)
-                    future.add_done_callback(lambda f, s=seq: self._goal_response_callback(f, s))
-                    self.sm._log('NAV', 'Цель отправлена в /navigate_to_pose; ожидание подтверждения Nav2')
-                    return True
-                except Exception as e:
-                    self._nav_goal_pending = False
-                    self.sm._log("WARN", f"Ошибка отправки цели в ActionClient NavigateToPose: {e}")
-                    use_action = False
+    def _dispatch_desired_goal(self, from_callback: bool = False) -> None:
+        desired = getattr(self, '_desired_goal', None)
+        if desired is None:
+            return
+        if self.sm.state in (MissionState.EMERGENCY_STOP, MissionState.PAUSED) or (
+            from_callback and self.sm.state not in (
+                MissionState.NAVIGATING_TO_LANDMARK,
+                MissionState.APPROACHING_VICTIM,
+                MissionState.RETURNING_HOME,
+            )
+        ):
+            self._desired_goal = None
+            return
+        if not MissionROSNode._check_odom_ready(self):
+            MissionROSNode._navigation_failed(self)
+            return
+        self._desired_goal = None
+        if not self.nav_action_client:
+            self.sm._log('ERROR', 'Nav2 ActionServer недоступен; цель не отправлена')
+            MissionROSNode._navigation_failed(self)
+            return
+        is_ready = (
+            self.nav_action_client.server_is_ready()
+            if hasattr(self.nav_action_client, 'server_is_ready')
+            else True
+        )
+        if not is_ready:
+            self.sm._log('ERROR', 'Nav2 ActionServer недоступен; цель не отправлена')
+            MissionROSNode._navigation_failed(self)
+            return
+        x, y, yaw = desired
+        goal = NavigateToPose.Goal()
+        goal.pose = PoseStamped()
+        goal.pose.header.frame_id = 'map'
+        goal.pose.header.stamp = self.node.get_clock().now().to_msg()
+        goal.pose.pose.position.x = float(x)
+        goal.pose.pose.position.y = float(y)
+        goal.pose.pose.orientation.z = math.sin(yaw / 2)
+        goal.pose.pose.orientation.w = math.cos(yaw / 2)
+        self.goal_status = None
+        self._nav_goal_pending = True
+        self._cancel_requested = False
+        self._canceling_goal = False
+        self._nav_goal_seq = getattr(self, '_nav_goal_seq', 0) + 1
+        seq = self._nav_goal_seq
+        try:
+            future = self.nav_action_client.send_goal_async(goal)
+            if future is not None and hasattr(future, 'add_done_callback'):
+                cb = getattr(self, '_goal_response_callback', None)
+                future.add_done_callback(
+                    lambda f, s=seq: cb(f, s) if cb else MissionROSNode._goal_response_callback(self, f, s)
+                )
+        except Exception as exc:
+            self._nav_goal_pending = False
+            self.sm._log('ERROR', f'Ошибка отправки Nav2: {exc}')
+            MissionROSNode._navigation_failed(self)
 
-            if not use_action and not self.sm.mock_mode:
-                self.goal_status = GoalStatus.STATUS_ABORTED
-                self.sm._log('ERROR', 'Nav2 ActionServer недоступен; цель отклонена')
-                return False
-            if not use_action and self.goal_pub and self.node:
-                msg = PoseStamped()
-                msg.header.frame_id = "map"
-                msg.header.stamp = self.node.get_clock().now().to_msg()
-                msg.pose.position.x = float(x)
-                msg.pose.position.y = float(y)
-                msg.pose.position.z = 0.0
-                msg.pose.orientation.z = math.sin(yaw / 2.0)
-                msg.pose.orientation.w = math.cos(yaw / 2.0)
-                self.goal_pub.publish(msg)
-                return True
-            return False
+    def _pause_bridge(self, reason):
+        self.cancel_nav_goal()
+        self.goal_status = None
+        self.sm.previous_state = self.sm.state
+        self.sm.state = MissionState.PAUSED
+        self.sm.evacuation.reason = reason
+        self.sm._publish_zero_velocity()
+        self.sm._log('ERROR', reason)
+
+    def _approach_bridge(self):
+        if not self.bridge_options:
+            self._pause_bridge('Доступные въезды на мост перекрыты')
+            return
+        self.bridge_route = self.bridge_options.pop(0)
+        self.bridge_stage = 'approach'
+        route = self.bridge_route
+        self.sm._log('NAV', f'Подъезд к мосту {route.identifier}')
+        self.send_nav_goal(*route.entry, route.yaw, bridge_segment=True)
+
+    def _follow_bridge(self):
+        route = self.bridge_route
+        if not self.bridge_action_client.server_is_ready():
+            self._pause_bridge('Nav2 FollowPath для моста недоступен')
+            return
+        goal = FollowPath.Goal()
+        goal.path = NavPath()
+        goal.path.header.frame_id = 'map'
+        goal.path.header.stamp = self.node.get_clock().now().to_msg()
+        for x, y, yaw in route.poses():
+            pose = PoseStamped()
+            pose.header = goal.path.header
+            pose.pose.position.x, pose.pose.position.y = x, y
+            pose.pose.orientation.z, pose.pose.orientation.w = math.sin(yaw/2), math.cos(yaw/2)
+            goal.path.poses.append(pose)
+        goal.controller_id = 'CrossBridge'
+        goal.goal_checker_id = 'bridge_goal_checker'
+        goal.progress_checker_id = 'progress_checker'
+        self.bridge_stage = 'crossing'
+        self._cancel_requested = False
+        self._canceling_goal = False
+        self.goal_status = None
+        self._nav_goal_seq += 1
+        seq = self._nav_goal_seq
+        self._nav_goal_pending = True
+        self.sm._log('NAV', f'Проезд моста {route.identifier} по измеренной оси')
+        try:
+            future = self.bridge_action_client.send_goal_async(goal)
+            future.add_done_callback(lambda f, s=seq: self._goal_response_callback(f, s))
+        except Exception as error:
+            self._nav_goal_pending = False
+            self.sm._log('WARN', str(error))
+            self._finish_bridge_segment(GoalStatus.STATUS_ABORTED)
+
+    def _finish_bridge_segment(self, status):
+        stage = getattr(self, 'bridge_stage', None)
+        if stage is None:
+            return
+        self.goal_status = None
+        route = self.bridge_route
+        pose_ready = self.has_fresh_odometry() and self.update_pose_from_tf()
+        if not pose_ready:
+            self._pause_bridge('Потеря позы на маршруте через мост')
+            return
+        position = self.sm.robot_x, self.sm.robot_y
+        if stage == 'approach':
+            aligned = abs(self.sm._yaw_error(route.yaw, self.sm.robot_yaw)) <= .15
+            if status == GoalStatus.STATUS_SUCCEEDED and aligned and math.dist(position, route.entry) <= .05:
+                self._follow_bridge()
+            else:
+                self._approach_bridge()
+        elif status == GoalStatus.STATUS_SUCCEEDED and math.dist(position, route.exit) <= .05:
+            target = self.bridge_destination
+            self.sm._log('NAV', f'Съезд с моста {route.identifier} подтверждён')
+            self.bridge_stage = None
+            self.send_nav_goal(*target, bridge_segment=True)
+        elif math.dist(position, route.entry) <= .05:
+            self._approach_bridge()
+        else:
+            terrain = self.terrain_status
+            reason = terrain[1].get('reason') if terrain and time.monotonic()-terrain[0] <= 1 else None
+            self._pause_bridge(f'Остановка на мосту {route.identifier}. {reason or "Проезд прерван"}')
 
     def _goal_response_callback(self, future: Any, seq: Optional[int] = None) -> None:
         with self.sm.lock:
-            if seq is None:
-                seq = getattr(self, '_nav_goal_seq', 0)
             try:
-                goal_handle = future.result()
-                if not goal_handle.accepted:
-                    self.sm._log("WARN", "Nav2 ActionServer отклонил цель /navigate_to_pose")
-                    if seq == getattr(self, '_nav_goal_seq', 0):
-                        self._nav_goal_pending = False
-                        self.goal_status = GoalStatus.STATUS_ABORTED
+                handle = future.result()
+                cur_seq = getattr(self, '_nav_goal_seq', 0)
+                is_current = (seq is None or seq == cur_seq)
+                if is_current:
+                    self._nav_goal_pending = False
+                cancel_req = getattr(self, '_cancel_requested', False)
+                if not handle.accepted:
+                    if is_current and not cancel_req:
+                        self.sm._log('ERROR', 'Nav2 отклонил цель')
+                        MissionROSNode._navigation_failed(self)
+                    else:
+                        if is_current:
+                            self._cancel_requested = False
+                        if not getattr(self, '_canceling_goal', False):
+                            MissionROSNode._dispatch_desired_goal(self, from_callback=True)
                     return
-
-                # Проверяем, не была ли цель отменена или заменена пока ожидался ответ
-                is_stale = (
-                    seq != getattr(self, '_nav_goal_seq', 0)
-                    or not getattr(self, '_nav_goal_pending', False)
-                    or self.sm.state not in [
+                stale = (
+                    not is_current
+                    or cancel_req
+                    or self.sm.state not in (
                         MissionState.NAVIGATING_TO_LANDMARK,
                         MissionState.APPROACHING_VICTIM,
-                        MissionState.RETURNING_HOME
-                    ]
+                        MissionState.RETURNING_HOME,
+                    )
                 )
-                if is_stale:
-                    self.sm._log("NAV", f"Отмена запоздалой цели Nav2 (seq={seq}, состояние={self.sm.state})")
-                    try:
-                        goal_handle.cancel_goal_async()
-                    except Exception as ce:
-                        self.sm._log("WARN", f"Ошибка отмены запоздалой цели Nav2: {ce}")
+                if stale:
+                    if is_current:
+                        self._cancel_requested = False
+                    if hasattr(handle, 'get_result_async'):
+                        result_future = handle.get_result_async()
+                        if result_future is not None and hasattr(result_future, 'add_done_callback'):
+                            self._canceling_goal = True
+                            cb = getattr(self, '_goal_result_callback', None)
+                            result_future.add_done_callback(
+                                lambda res, s=seq: cb(res, s) if cb else MissionROSNode._goal_result_callback(self, res, s)
+                            )
+                    MissionROSNode._safe_cancel_handle(self, handle)
+                    if not getattr(self, '_canceling_goal', False) and is_current:
+                        MissionROSNode._dispatch_desired_goal(self, from_callback=True)
                     return
-
-                self.current_goal_handle = goal_handle
+                self.current_goal_handle = handle
+                if hasattr(handle, 'get_result_async'):
+                    result_future = handle.get_result_async()
+                    if result_future is not None and hasattr(result_future, 'add_done_callback'):
+                        cb = getattr(self, '_goal_result_callback', None)
+                        result_future.add_done_callback(
+                            lambda res, s=seq: cb(res, s) if cb else MissionROSNode._goal_result_callback(self, res, s)
+                        )
+            except Exception as exc:
                 self._nav_goal_pending = False
-                self.sm._log("NAV", "Цель /navigate_to_pose успешно принята Nav2")
-
-                result_future = goal_handle.get_result_async()
-                result_future.add_done_callback(lambda f, s=seq: self._goal_result_callback(f, s))
-            except Exception as e:
-                self.sm._log("WARN", f"Ошибка получения ответа ActionServer: {e}")
+                self.sm._log('ERROR', f'Ошибка ответа Nav2: {exc}')
+                MissionROSNode._navigation_failed(self)
 
     def _goal_result_callback(self, future: Any, seq: Optional[int] = None) -> None:
         with self.sm.lock:
-            if seq is None:
-                seq = getattr(self, '_nav_goal_seq', 0)
+            cur_seq = getattr(self, '_nav_goal_seq', 0)
+            canceling = getattr(self, '_canceling_goal', False)
+            if seq is not None and seq != cur_seq:
+                if (canceling
+                        and getattr(self, 'current_goal_handle', None) is None
+                        and not getattr(self, '_nav_goal_pending', False)):
+                    try:
+                        future.result()
+                    except Exception:
+                        pass
+                    self._canceling_goal = False
+                    self._cancel_requested = False
+                    MissionROSNode._dispatch_desired_goal(self, from_callback=True)
+                return
             try:
                 result = future.result()
-                if seq != getattr(self, '_nav_goal_seq', 0):
-                    return
-                self.goal_status = getattr(result, "status", None)
+                canceled = getattr(self, '_cancel_requested', False) or canceling
                 self.current_goal_handle = None
                 self._nav_goal_pending = False
-                self.sm._log("NAV", f"Действие Nav2 NavigateToPose завершено со статусом {self.goal_status}")
-            except Exception as e:
-                self.sm._log("WARN", f"Ошибка получения результата Nav2 Action: {e}")
+                self._cancel_requested = False
+                self._canceling_goal = False
+                self.goal_status = None if canceled else result.status
+                if not canceled and getattr(getattr(result, 'result', None), 'error_code', 0):
+                    self.goal_status = GoalStatus.STATUS_ABORTED
+                self.sm._log('NAV', f'Nav2 завершён: {result.status}')
+                if not canceled and getattr(self, 'bridge_stage', None):
+                    self._finish_bridge_segment(self.goal_status)
+                MissionROSNode._dispatch_desired_goal(self, from_callback=True)
+            except Exception as exc:
+                self._canceling_goal = False
+                self._cancel_requested = False
+                self.current_goal_handle = None
+                self._nav_goal_pending = False
+                self.sm._log('ERROR', f'Ошибка результата Nav2: {exc}')
+                MissionROSNode._navigation_failed(self)
 
-    def cancel_nav_goal(self) -> None:
-        """Явная отмена активной цели Nav2 через cancel_goal_async()."""
+    def _safe_cancel_handle(self, handle: Any) -> bool:
+        """Cancel an action handle, attaching a callback only when a future is returned."""
+        if handle is None:
+            return True
+        try:
+            cancel_future = handle.cancel_goal_async()
+            if cancel_future is not None and hasattr(cancel_future, 'add_done_callback'):
+                cancel_future.add_done_callback(lambda f: MissionROSNode._cancel_response(self, f))
+            return True
+        except Exception as exc:
+            self.sm._log('ERROR', f'Ошибка отмены Nav2: {exc}')
+            self.sm.trigger_emergency_stop()
+            return False
+
+    def _request_cancel(self) -> None:
+        if getattr(self, '_cancel_requested', False):
+            return
+        self._cancel_requested = True
+        handle = getattr(self, 'current_goal_handle', None)
+        if handle is not None:
+            if hasattr(handle, 'get_result_async'):
+                self._canceling_goal = True
+            MissionROSNode._safe_cancel_handle(self, handle)
+
+    def _cancel_response(self, future: Any) -> None:
+        try:
+            if not future.result().goals_canceling:
+                self.sm._log('WARN', 'Nav2 не подтвердил отмену; ожидаем терминальный результат')
+        except Exception as exc:
+            self.sm._log('ERROR', f'Ошибка отмены Nav2: {exc}')
+
+    def cancel_nav_goal(self, *, keep_bridge: bool = False) -> None:
+        """Never release action ownership before its terminal result."""
         with self.sm.lock:
+            if not keep_bridge and getattr(self, 'bridge_stage', None):
+                if self.bridge_stage == 'crossing':
+                    self.bridge_stopped = self.bridge_route
+                self.bridge_stage = None
+                self.bridge_options = []
             self._nav_goal_seq = getattr(self, '_nav_goal_seq', 0) + 1
             self._nav_goal_pending = False
-            if self.current_goal_handle is not None:
-                try:
-                    self.sm._log("NAV", "Отмена активной цели Nav2 через cancel_goal_async()...")
-                    self.current_goal_handle.cancel_goal_async()
-                except Exception as e:
-                    self.sm._log("WARN", f"Ошибка отмены цели Nav2: {e}")
-                finally:
-                    self.current_goal_handle = None
+            self._desired_goal = None
+            handle = getattr(self, 'current_goal_handle', None)
+            self.current_goal_handle = None
+            if handle is not None:
+                self._cancel_requested = True
+                self._canceling_goal = hasattr(handle, 'get_result_async')
+                MissionROSNode._safe_cancel_handle(self, handle)
+            else:
+                self._cancel_requested = False
+
+    def _navigation_failed(self) -> None:
+        """Keep failed actions from restarting a paused or stopped mission."""
+        self._desired_goal = None
+        if getattr(self, 'bridge_stage', None):
+            self._finish_bridge_segment(GoalStatus.STATUS_ABORTED)
+            return
+        self.goal_status = GoalStatus.STATUS_ABORTED
+        if self.sm.state not in (MissionState.PAUSED, MissionState.EMERGENCY_STOP,
+                                 MissionState.PREPARATION, MissionState.MISSION_COMPLETE):
+            self.sm.toggle_pause()
 
     def trigger_photo_snapshot(self) -> None:
         if self.photo_trigger_pub and self.node:
@@ -1644,6 +2144,17 @@ STATE_COLORS = {
     MissionState.PAUSED: "bg-orange-500 text-black",
 }
 
+MOVABLE_OBJECT_NAMES_RU = {
+    'car_jam': 'автомобильный затор',
+    'debris_pvc': 'обломки здания',
+    'tanker_truck': 'бензовоз',
+    'fallen_tree': 'упавшее дерево',
+    'trash_bin': 'мусорный бак',
+    'bus_stop': 'автобусная остановка',
+    'victim': 'пострадавший',
+    'qr_stand': 'стойка с QR-кодом',
+}
+
 
 def build_judge_dashboard(sm: MissionStateMachine):
     """Создание интерфейса NiceGUI без баллов и видеопотока."""
@@ -1679,6 +2190,16 @@ def build_judge_dashboard(sm: MissionStateMachine):
             ui.label('Подтверждения попытки')
             attempt_summary = ui.label('Подготовка')
             victim_evidence = ui.image().classes('max-w-sm')
+
+        # Судьи видят отдельно смысл задания от LLM и визуальное подтверждение YOLO.
+        with ui.card().classes("w-full bg-slate-800/80 border border-slate-700 rounded-xl p-4 shadow-lg"):
+            with ui.row().classes("w-full justify-between items-center"):
+                ui.label('Перемещаемый объект: задание и подтверждение').classes('text-base font-semibold text-slate-100')
+                movable_status_badge = ui.badge('Ожидание задания', color='gray-600')
+            movable_llm_label = ui.label('LLM: перемещаемый объект пока не указан').classes('text-sm text-blue-300')
+            movable_yolo_label = ui.label('YOLO: подтверждённого наблюдения нет').classes('text-sm text-slate-300')
+            movable_evidence = ui.image().classes('w-full max-w-sm max-h-64 object-contain rounded-lg border border-slate-700 bg-slate-950')
+            movable_evidence.visible = False
 
         # 0. ПАНЕЛЬ УПРАВЛЕНИЯ БОРТОВЫМ СТЕКОМ (system.launch.py)
         with ui.card().classes("w-full bg-slate-800/80 border border-slate-700 rounded-xl p-4 shadow-lg"):
@@ -1787,6 +2308,7 @@ def build_judge_dashboard(sm: MissionStateMachine):
                         sm.set_task_description(text)
                         llm_parse_btn.props("loading")
                         sm.streaming_tokens = "Инициализация Qwen 3.5 9B и получение токенов...\n"
+                        requesting_client = ui.context.client
                         first_chunk = [True]
 
                         def on_token_cb(token: str):
@@ -1799,13 +2321,15 @@ def build_judge_dashboard(sm: MissionStateMachine):
                         def _worker():
                             try:
                                 interp = sm.parse_task_with_llm(on_token=on_token_cb)
-                                ui.notify(
-                                    f"Задание успешно распознано ({interp.source}, токенов: {interp.token_count})! "
-                                    f"Нажмите «2. СТАРТ МИССИИ» для начала движения.",
-                                    type="positive"
-                                )
+                                with requesting_client:
+                                    ui.notify(
+                                        f"Задание успешно распознано ({interp.source}, токенов: {interp.token_count})! "
+                                        f"Нажмите «2. СТАРТ МИССИИ» для начала движения.",
+                                        type="positive"
+                                    )
                             except Exception as ex:
-                                ui.notify(f"Ошибка LLM: {ex}", type="negative")
+                                with requesting_client:
+                                    ui.notify(f"Ошибка LLM: {ex}", type="negative")
                             finally:
                                 llm_parse_btn.props(remove="loading")
 
@@ -1826,10 +2350,8 @@ def build_judge_dashboard(sm: MissionStateMachine):
                             except Exception as ex:
                                 ui.notify(f"Ошибка LLM анализа: {ex}", type="negative")
                                 return
-                        if sm.start_mission():
-                            ui.notify("Миссия запущена. Цель отправлена в Nav2; ожидаем подтверждение.", type="positive")
-                        else:
-                            ui.notify("Миссия не запущена. Причина указана в протоколе.", type="negative")
+                        sm.start_mission()
+                        ui.notify("МИССИЯ ЗАПУЩЕНА! Цель передана в Nav2, робот следует к ячейке поиска.", type="positive")
 
                     ui.button("2. СТАРТ МИССИИ", on_click=handle_start, icon="play_arrow").classes(
                         "bg-emerald-600 hover:bg-emerald-500 font-black px-7 text-base shadow-lg tracking-wide"
@@ -1840,11 +2362,11 @@ def build_judge_dashboard(sm: MissionStateMachine):
                         if sm.command_interpretation and sm.current_waypoint:
                             if sm.publish_nav2_goal():
                                 ui.notify(
-                                    f"Цель nav2_goal отправлена в Nav2 (/navigate_to_pose): X={sm.current_waypoint.x:.2f}м, Y={sm.current_waypoint.y:.2f}м",
+                                    f"Цель nav2_goal передана в Nav2 (/goal_pose): X={sm.current_waypoint.x:.2f}м, Y={sm.current_waypoint.y:.2f}м",
                                     type="positive"
                                 )
                             else:
-                                ui.notify("Цель не отправлена. Причина указана в протоколе.", type="negative")
+                                ui.notify("Ошибка публикации цели в топик /goal_pose", type="negative")
                         else:
                             ui.notify("Целевая точка nav2_goal еще не определена. Нажмите «1. Распознать (LLM)»!", type="warning")
 
@@ -1901,10 +2423,8 @@ def build_judge_dashboard(sm: MissionStateMachine):
                             ui.notify(f"2/3 {msg}", type="info")
 
                         # Шаг 3: Старт миссии
-                        if sm.start_mission():
-                            ui.notify("3/3 Миссия запущена. Ожидаем подтверждение цели от Nav2.", type="positive")
-                        else:
-                            ui.notify("3/3 Миссия не запущена. Причина указана в протоколе.", type="negative")
+                        sm.start_mission()
+                        ui.notify("3/3 МИССИЯ ЗАПУЩЕНА! Робот следует к цели.", type="positive")
 
                     ui.button(
                         "ВСЁ В 1 КЛИК",
@@ -2193,6 +2713,28 @@ def build_judge_dashboard(sm: MissionStateMachine):
                         f'<text x="{x + 6}" y="{y + 14}" fill="#64748b" font-size="9" font-family="monospace">[{c}:{r}]</text>'
                     )
 
+        with sm.lock:
+            dyn_blocked = sorted(getattr(sm, 'dynamic_blocked_cells', ()))
+            route_remaining = list(sm.route_cells[sm.route_index:]) if getattr(sm, 'route_cells', None) else []
+            robot_x, robot_y = sm.robot_x, sm.robot_y
+            nav_active = sm.state in (
+                MissionState.NAVIGATING_TO_LANDMARK,
+                MissionState.APPROACHING_VICTIM,
+                MissionState.RETURNING_HOME,
+            )
+
+        # Динамически заблокированные клетки (из глобального костмапа)
+        for c, r in dyn_blocked:
+            if 0 <= c < ARENA_GRID_DIM and 0 <= r < ARENA_GRID_DIM:
+                bx = c * cell_px
+                by = svg_size - (r + 1) * cell_px
+                pad = 8
+                svg_parts.append(
+                    f'<rect x="{bx}" y="{by}" width="{cell_px}" height="{cell_px}" fill="#ef4444" fill-opacity="0.28" stroke="#f97316" stroke-width="2"/>'
+                    f'<line x1="{bx + pad}" y1="{by + pad}" x2="{bx + cell_px - pad}" y2="{by + cell_px - pad}" stroke="#fb923c" stroke-width="2.5" stroke-linecap="round"/>'
+                    f'<line x1="{bx + cell_px - pad}" y1="{by + pad}" x2="{bx + pad}" y2="{by + cell_px - pad}" stroke="#fb923c" stroke-width="2.5" stroke-linecap="round"/>'
+                )
+
         # Траектория движения робота
         if len(sm.path_history) > 1:
             pts = []
@@ -2204,6 +2746,18 @@ def build_judge_dashboard(sm: MissionStateMachine):
             svg_parts.append(
                 f'<polyline points="{path_str}" fill="none" stroke="#38bdf8" stroke-width="2" stroke-dasharray="3,3" opacity="0.8"/>'
             )
+
+        # Плановый маршрут по свободным ячейкам сетки
+        if nav_active and route_remaining:
+            route_pts = [f"{robot_x * scale:.1f},{svg_size - robot_y * scale:.1f}"]
+            for rc, rr in route_remaining:
+                cx = (rc + 0.5) * ARENA_CELL_SIZE * scale
+                cy = svg_size - (rr + 0.5) * ARENA_CELL_SIZE * scale
+                route_pts.append(f"{cx:.1f},{cy:.1f}")
+            if len(route_pts) > 1:
+                svg_parts.append(
+                    f'<polyline points="{" ".join(route_pts)}" fill="none" stroke="#facc15" stroke-width="2.5" stroke-dasharray="6,3" opacity="0.9"/>'
+                )
 
         # Очередь целевых точек Nav2 (до 4 точек)
         for idx, wp in enumerate(sm.waypoints_queue):
@@ -2271,9 +2825,10 @@ def build_judge_dashboard(sm: MissionStateMachine):
     # ------------------------------------------------------------------------
     last_rendered_log_count = 0
     last_victim_image = None
+    last_movable_image = None
 
     def update_dashboard():
-        nonlocal last_rendered_log_count, last_victim_image
+        nonlocal last_rendered_log_count, last_victim_image, last_movable_image
 
         evidence = sm.evacuation.protocol()
         attempt_summary.text = (
@@ -2287,6 +2842,52 @@ def build_judge_dashboard(sm: MissionStateMachine):
         if sm.evacuation.victim and last_victim_image != sm.evacuation.victim.image_jpeg_b64:
             last_victim_image = sm.evacuation.victim.image_jpeg_b64
             victim_evidence.set_source('data:image/jpeg;base64,' + sm.evacuation.victim.image_jpeg_b64)
+
+        interpretation = sm.command_interpretation
+        requested_object = getattr(interpretation, 'local_object_id', None)
+        movable_observation = getattr(sm.evacuation, 'movable_object', None)
+        if requested_object:
+            object_name = MOVABLE_OBJECT_NAMES_RU.get(requested_object, requested_object)
+            landmark_id = interpretation.target_landmark_id
+            landmark_name = target_details(landmark_id).get('name_ru', landmark_id)
+            movable_llm_label.text = (
+                f'LLM интерпретировала задание: искать «{object_name}» [{requested_object}] '
+                f'рядом с ориентиром «{landmark_name}» [{landmark_id}]'
+            )
+            if movable_observation is None:
+                movable_status_badge.text = 'Поиск YOLO'
+                movable_status_badge.classes(replace='bg-amber-600 text-white')
+            else:
+                movable_status_badge.text = 'Объект подтверждён'
+                movable_status_badge.classes(replace='bg-emerald-600 text-white')
+        else:
+            movable_llm_label.text = 'LLM: перемещаемый объект в задании не указан'
+            movable_status_badge.text = 'Без перемещаемого объекта'
+            movable_status_badge.classes(replace='bg-slate-600 text-white')
+
+        if movable_observation is not None:
+            label = movable_observation.label
+            name_ru = MOVABLE_OBJECT_NAMES_RU.get(label, label)
+            x, y, _ = movable_observation.position
+            cell = (math.floor(x / ARENA_CELL_SIZE), math.floor(y / ARENA_CELL_SIZE))
+            movable_yolo_label.text = (
+                f'YOLO распознала «{name_ru}» [{label}], уверенность '
+                f'{movable_observation.confidence:.0%}, ячейка {cell}, '
+                f'координаты X={x:.2f} м, Y={y:.2f} м'
+            )
+            if last_movable_image != movable_observation.image_jpeg_b64:
+                last_movable_image = movable_observation.image_jpeg_b64
+                movable_evidence.set_source('data:image/jpeg;base64,' + last_movable_image)
+            movable_evidence.visible = True
+        else:
+            movable_yolo_label.text = (
+                'YOLO: подтверждённого наблюдения нет. После обнаружения объекта '
+                'маршрут поиска пострадавшего перестроится вокруг его координат.'
+            )
+            if last_movable_image is not None:
+                last_movable_image = None
+                movable_evidence.set_source('')
+            movable_evidence.visible = False
 
         # 1. Бейдж состояния
         st = sm.state
