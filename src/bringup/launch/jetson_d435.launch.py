@@ -65,9 +65,21 @@ def generate_launch_description() -> LaunchDescription:
             'image_reliability': LaunchConfiguration('image_reliability'),
         }.items(),
     )
+    aruco = Node(
+        package='vision', executable='aruco_reader_node', name='jetson_bench_aruco',
+        condition=IfCondition(LaunchConfiguration('enable_aruco')),
+        parameters=[{
+            'image_topic': '/camera/color/image_raw/compressed',
+            'dictionary': LaunchConfiguration('aruco_dictionary'),
+        }],
+        output='screen',
+    )
     return LaunchDescription([
         DeclareLaunchArgument('enable_qr', default_value='false',
                               description='Decode QR locally from D435'),
+        DeclareLaunchArgument('enable_aruco', default_value='false',
+                              description='Read ArUco marker IDs locally from D435'),
+        DeclareLaunchArgument('aruco_dictionary', default_value='DICT_6X6_250'),
         DeclareLaunchArgument('qr_backend', default_value='opencv', choices=['opencv', 'zxing']),
         DeclareLaunchArgument('require_trigger', default_value='false', choices=['true', 'false']),
         DeclareLaunchArgument('image_reliability', default_value='best_effort',
@@ -85,5 +97,6 @@ def generate_launch_description() -> LaunchDescription:
             LogInfo(msg=f'D435 bench: CycloneDDS loopback, domain {BENCH_DOMAIN}'),
             camera,
             GroupAction([qr, zxing_qr], condition=IfCondition(LaunchConfiguration('enable_qr'))),
+            aruco,
         ]),
     ])
