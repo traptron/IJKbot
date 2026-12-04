@@ -21,6 +21,7 @@ class ZxingQrReader(Node):
             ('image_topic', '/camera/color/image_raw'),
             ('image_reliability', 'best_effort'),
             ('status_topic', '/victim_status'),
+            ('detected_topic', '/vision/qr/detected'),
             ('confirm_frames', 2),
             ('reset_timeout_sec', 1.2),
             ('max_process_hz', 8.0),
@@ -87,6 +88,7 @@ class ZxingQrReader(Node):
         self._next_process_at = 0.0
 
         self._status = self.create_publisher(String, params['status_topic'], 10)
+        self._detected = self.create_publisher(Bool, params['detected_topic'], 10)
         self._snapshot = None
         if params['publish_confirm_snapshot']:
             from PIL import Image as PilImage
@@ -257,6 +259,7 @@ class ZxingQrReader(Node):
                 image.data, image.width, image.height, image.step, image.encoding)
         except (TypeError, ValueError, RuntimeError) as error:
             self._confirmation.observe(None, now)
+            self._detected.publish(Bool(data=False))
             if self._trigger_at is not None:
                 self._decoded_frames += 1
                 self._decode_misses += 1
@@ -266,6 +269,7 @@ class ZxingQrReader(Node):
         now = monotonic()
         decode_ms = (finished - started) * 1000.0
         has_hit = text is not None and bool(text.strip())
+        self._detected.publish(Bool(data=has_hit))
         if self._trigger_at is not None:
             self._decoded_frames += 1
             if has_hit:

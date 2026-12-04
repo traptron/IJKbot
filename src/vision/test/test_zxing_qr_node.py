@@ -22,7 +22,9 @@ def test_continuous_reader_republishes_after_mission_photo_reset(monkeypatch):
         monkeypatch.setattr(zxing_qr_node, 'monotonic', lambda: now)
         monkeypatch.setattr(node._decoder, 'decode_image', lambda *_args: 'Состояние')
         messages = []
+        detections = []
         node._status = SimpleNamespace(publish=messages.append)
+        node._detected = SimpleNamespace(publish=detections.append)
 
         for stamp in range(1, 7):
             if stamp == 5:
@@ -34,6 +36,7 @@ def test_continuous_reader_republishes_after_mission_photo_reset(monkeypatch):
             node._on_image(image)
 
         assert [msg.data for msg in messages] == ['Состояние', 'Состояние']
+        assert any(msg.data for msg in detections)
     finally:
         if node is not None:
             node.destroy_node()
