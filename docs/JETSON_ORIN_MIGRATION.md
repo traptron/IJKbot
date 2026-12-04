@@ -168,6 +168,19 @@ timeout 10s ros2 topic echo --no-daemon --once --no-arr \
 timeout 20s ros2 topic echo --no-daemon --once /victim_status std_msgs/msg/String
 ```
 
+Для общего ROS-графа с ноутбуком при заезде используйте режим `shared`:
+
+```bash
+ROS_DOMAIN_ID=42 RMW_IMPLEMENTATION=rmw_cyclonedds_cpp \
+  ros2 launch bringup jetson_d435.launch.py \
+  network_mode:=shared domain_id:=42 enable_qr:=true qr_backend:=zxing
+```
+
+Этот режим публикует `/victim_status`, `/vision/qr/detected` и
+`/vision/qr/image/compressed` в общем домене. Если для связи с ноутбуком
+настроен `CYCLONEDDS_URI`, он сохраняется. На ноутбуке проверьте
+`ros2 topic info /victim_status -v` и `ros2 topic echo /victim_status`.
+
 Подтвердите CameraInfo для RGB и глубины и ненулевые возрастающие
 timestamps. Если wrapper публикует другие имена, сначала проверьте
 их через `topic list -t` и `topic info --verbose`. Убедитесь, что
