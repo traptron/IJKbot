@@ -232,7 +232,10 @@ class ControlCenterServer(ControlServices):
         frame = self.bridge.camera_frame()
         status = self.bridge.yolo_snapshot() or {}
         ready = bool(frame and status.get('ready'))
-        return web.json_response({'ready': ready, 'model_path': status.get('model_path', self.yolo_orin.model_path),
+        running = await asyncio.to_thread(self.yolo_orin.running)
+        return web.json_response({'ready': ready, 'running': running,
+                                  'model_path': status.get('model_path', self.yolo_orin.model_path),
+                                  'objects_model_path': status.get('objects_model_path', self.yolo_orin.objects_model_path),
                                   'names': status.get('names', ['victim']), 'error': status.get('error'),
                                   'robot_camera': frame is not None, 'inference_host': 'orin'})
 
@@ -241,13 +244,17 @@ class ControlCenterServer(ControlServices):
         model_path = data.get('model_path')
         if not isinstance(model_path, str):
             raise web.HTTPBadRequest(text='Укажите путь к модели на Orin')
+        objects_model_path = data.get('objects_model_path')
+        if objects_model_path is not None and not isinstance(objects_model_path, str):
+            raise web.HTTPBadRequest(text='Укажите путь к модели объектов на Orin')
         try:
-            result = await asyncio.to_thread(self.yolo_orin.start, model_path)
+            result = await asyncio.to_thread(self.yolo_orin.start, model_path, objects_model_path)
         except ValueError as exc:
             raise web.HTTPBadRequest(text=str(exc)) from exc
         except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
             raise web.HTTPServiceUnavailable(text=str(exc)) from exc
-        await self.log(f'YOLO предпросмотр: запущен на Orin с моделью {result["model_path"]}')
+        await self.log(f'YOLO предпросмотр: запущен на Orin с моделями {result["model_path"]}, '
+                       f'{result["objects_model_path"] or "без объектов"}')
         return web.json_response(result)
 
     async def yolo_preview_stream(self, request):
@@ -266,6 +273,8 @@ class ControlCenterServer(ControlServices):
                     status = self.bridge.yolo_snapshot() or {}
                     await ws.send_json({'type': 'result', 'jpeg': base64.b64encode(jpeg).decode('ascii'),
                                         'detections': status.get('detections'),
+                                        'qr': status.get('qr'),
+                                        'names': status.get('names'),
                                         'inference_ms': status.get('inference_ms', 0),
                                         'ready': status.get('ready', False), 'error': status.get('error')})
                 try:

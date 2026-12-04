@@ -118,6 +118,23 @@ ALLOWED_TARGET_IDS = [
 
 
 STATIC_TARGET_IDS = ["yellow_building", "parking", "blue_building", "river", "bridges"]
+MOVABLE_OBJECT_DETAILS: Dict[str, Dict[str, Any]] = {
+    'tanker_truck': {'name_ru': 'Бензовоз', 'pattern': r'\b(?:бензовоз\w*|автоцистерн\w*|цистерн\w*)\b'},
+    'fallen_tree': {'name_ru': 'Упавшее дерево', 'pattern': r'\b(?:упавш\w*|повален\w*)\s+(?:дерев\w*|берез\w*)\b'},
+    'car_jam': {'name_ru': 'Автомобильный затор', 'pattern': r'\b(?:затор\w*|пробк\w*)\b'},
+    'debris_pvc': {'name_ru': 'Завал', 'pattern': r'\b(?:завал\w*|обломк\w*)\b'},
+    'trash_bin': {'name_ru': 'Мусорный бак', 'pattern': r'\b(?:мусорн\w*\s+(?:бак\w*|контейнер\w*)|урн\w*)\b'},
+    'bus_stop': {'name_ru': 'Автобусная остановка', 'pattern': r'\b(?:автобусн\w*\s+остановк\w*|остановк\w*\s+автобус\w*)\b'},
+}
+
+
+def movable_mentions(text: str) -> List[str]:
+    """Find explicit movable-object names; location is never inferred here."""
+    normalized = text.lower().replace('ё', 'е')
+    return [key for key, details in MOVABLE_OBJECT_DETAILS.items()
+            if re.search(details['pattern'], normalized)]
+
+
 VALID_LOCAL_OBJECT_IDS = [
     "tanker_truck",
     "fallen_tree",
@@ -139,10 +156,7 @@ STATIC_PATTERNS = {
 def static_mentions(text: str) -> List[str]:
     """Explicit map anchors; colors must describe a house/building, not a car."""
     normalized = text.lower().replace('ё', 'е')
-    mentions = [key for key, pattern in STATIC_PATTERNS.items() if re.search(pattern, normalized)]
-    if re.search(r"\bобломк\w*\s+желт\w*\s+здани\w*\b", normalized):
-        mentions = [key for key in mentions if key != "yellow_building"]
-    return mentions
+    return [key for key, pattern in STATIC_PATTERNS.items() if re.search(pattern, normalized)]
 
 
 def target_details(target_id: str) -> Dict[str, Any]:
@@ -376,6 +390,9 @@ SYSTEM_PROMPT = (
     'Парковка — постоянный ориентир. Автобусная остановка (bus_stop), обломки (debris_pvc), '
     'бензовоз (tanker_truck), дерево (fallen_tree), затор (car_jam), мусорный бак (trash_bin) '
     'могут перемещаться, поэтому выбирай их как local_object_id рядом со статичным ориентиром. '
+    'Если назван бензовоз, local_object_id=tanker_truck; упавшее дерево=fallen_tree; '
+    'затор/пробка=car_jam; завал/обломки=debris_pvc; мусорный бак=trash_bin; '
+    'автобусная остановка=bus_stop. Никогда не опускай явно названный перемещаемый объект. '
     'Координаты и описание объектов бери из карты, не придумывай положение перемещаемых объектов. '
     'Учитывай отрицания и исправления. При неоднозначном районе верни unknown. '
     'search_strategy=inspect_perimeter. reasoning — краткое объяснение на русском.'
@@ -482,6 +499,8 @@ class LLMClient:
         cleaned_text = task_description.strip()
         if not cleaned_text:
             raise ValueError("Укажите задание и статичный ориентир поиска")
+        if len(movable_mentions(cleaned_text)) > 1:
+            raise ValueError('Укажите одно задание с одним перемещаемым объектом за раз')
 
         t_start = time.time()
         try:
@@ -499,6 +518,30 @@ class LLMClient:
             latency = time.time() - t_start
 
             parsed_json = self._extract_json(raw_result)
+            explicit_objects = movable_mentions(cleaned_text)
+            explicit_landmarks = static_mentions(cleaned_text)
+            expected_object = explicit_objects[0] if len(explicit_objects) == 1 else None
+            expected_landmark = explicit_landmarks[0] if len(explicit_landmarks) == 1 else None
+            object_mismatch = expected_object is not None and parsed_json.get('local_object_id') != expected_object
+            landmark_mismatch = (expected_landmark is not None and
+                                 parsed_json.get('target_landmark_id') != expected_landmark)
+            if object_mismatch or landmark_mismatch:
+                # Retry a contradictory model answer once. The validator below
+                # still rejects the answer if the LLM does not correct itself.
+                constraints = []
+                if expected_landmark:
+                    constraints.append(f'статичный ориентир: {expected_landmark}')
+                if expected_object:
+                    constraints.append(f'перемещаемый объект: {expected_object}')
+                correction = (cleaned_text + '\nПредыдущий JSON противоречил явным словам задания. '
+                              'Проверь поля: ' + '; '.join(constraints) + '. '
+                              'Верни исправленный JSON по той же схеме.')
+                retry_result = self._query_ollama(correction)
+                raw_result, extra_tokens = (retry_result if isinstance(retry_result, tuple)
+                                            else (retry_result, len(retry_result.split())))
+                token_count += extra_tokens
+                parsed_json = self._extract_json(raw_result)
+                latency = time.time() - t_start
             landmark_id = parsed_json.get("target_landmark_id", "").strip().lower()
             strategy = parsed_json.get("search_strategy", "inspect_perimeter_4_points").strip()
             reasoning = parsed_json.get("reasoning", "").strip()
@@ -508,9 +551,13 @@ class LLMClient:
                 local_object = local_object.strip().lower() or None
             if local_object is not None and local_object not in VALID_LOCAL_OBJECT_IDS:
                 raise ValueError("Неизвестный локальный объект")
+            if expected_object and local_object != expected_object:
+                raise ValueError('LLM не подтвердила явно названный перемещаемый объект')
 
             # Валидация ID ориентира (поддерживает статичные элементы арены или 'unknown' с подвижным объектом)
             if landmark_id == "unknown":
+                if expected_landmark:
+                    raise ValueError('LLM выбрала ориентир, противоречащий явному тексту задания')
                 if not local_object:
                     raise ValueError("target_landmark_id='unknown' допустим только при заданном local_object_id")
                 valid_goals = arena_sweep_goals(self.arena)
@@ -519,6 +566,8 @@ class LLMClient:
             else:
                 if landmark_id not in STATIC_TARGET_IDS:
                     raise ValueError(f"Неизвестный target_landmark_id: '{landmark_id}'")
+                if expected_landmark and landmark_id != expected_landmark:
+                    raise ValueError('LLM выбрала ориентир, противоречащий явному тексту задания')
                 # Точки осмотра берутся только из карты выбранного статичного объекта.
                 valid_goals = default_nav2_goals(landmark_id, self.arena)
                 if not valid_goals:
@@ -652,8 +701,6 @@ class LLMClient:
         Выбирает только единственный явно указанный статичный ориентир.
         Приоритет отдаётся статичным элементам арены (здания, мосты, парковка).
         """
-        if re.search(r"\bобломк\w*\s+желт\w*\s+здани\w*\b", text.lower().replace('ё', 'е')):
-            raise ValueError("Ориентир «обломки жёлтого здания» требует распознавания локальной LLM.")
         mentions = static_mentions(text)
         # Эвристика не разрешает отрицания/сравнения нескольких мест: здесь нужна LLM.
         if len(mentions) != 1 or re.search(
@@ -661,19 +708,25 @@ class LLMClient:
             raise ValueError("Не удалось однозначно выбрать статичный ориентир. "
                              "Уточните здание, парковку, реку или мосты; проверьте Ollama.")
         best_landmark = mentions[0]
+        movable = movable_mentions(text)
+        if len(movable) > 1:
+            raise ValueError('В задании указано несколько перемещаемых объектов; нужна LLM')
         goals = default_nav2_goals(best_landmark, self.arena)
         if not goals:
             raise ValueError("У статичного ориентира нет точек осмотра на карте")
         goals = [validate_nav2_goal(g, best_landmark, self.arena) for g in goals]
-        reasoning = (f"Статичный ориентир '{best_landmark}' определён резервной эвристикой. "
-                     "Точки осмотра взяты из его конфигурации карты.")
+        reasoning = (f"Статичный ориентир '{best_landmark}' и перемещаемый объект "
+                     f"'{movable[0] if movable else 'не задан'}' определены резервной эвристикой. "
+                     "Точки осмотра взяты из конфигурации карты.")
         fallback_dict = dict(target_landmark_id=best_landmark,
+            local_object_id=movable[0] if movable else None,
             search_strategy="inspect_perimeter", reasoning=reasoning,
             nav2_goals=goals, nav2_goal=goals[0], target_waypoints=goals,
             source="heuristic_fallback")
         raw_json_str = json.dumps(fallback_dict, ensure_ascii=False, indent=2)
         return CommandInterpretation(
             target_landmark_id=best_landmark, search_strategy="inspect_perimeter",
+            local_object_id=movable[0] if movable else None,
             reasoning=reasoning, confidence=0.6, source="heuristic_fallback",
             raw_response=fallback_dict, nav2_goal=goals[0], nav2_goals=goals,
             target_waypoints=list(goals), raw_text=raw_json_str,

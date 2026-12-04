@@ -45,6 +45,10 @@ def generate_launch_description():
         default_value='true',
         description='Запускать ли распознавание QR-кодов (qr_reader_node)'
     )
+    declare_enable_aruco = DeclareLaunchArgument(
+        'enable_aruco', default_value='true',
+        description='Запускать существующий ArUco-ридер параллельно с QR и YOLO',
+    )
     declare_qr_backend = DeclareLaunchArgument(
         'qr_backend', default_value='opencv', choices=['opencv', 'zxing'],
         description='Бортовой QR-ридер: существующий OpenCV или ZXing на сыром изображении'
@@ -53,7 +57,12 @@ def generate_launch_description():
     declare_depth_profile = DeclareLaunchArgument('depth_profile', default_value='848x480x15')
     declare_victim_model = DeclareLaunchArgument(
         'victim_model_path', default_value='',
-        description='Локальный путь к модели YOLO с одним классом victim для камеры D435',
+        description='Локальный путь к общей модели YOLO для камеры D435',
+    )
+    declare_yolo_params = DeclareLaunchArgument(
+        'yolo_params_file',
+        default_value=os.path.join(pkg_vision, 'config', 'victim_yolo.yaml'),
+        description='Параметры YOLO; для общей модели использовать all_elements_yolo.yaml',
     )
 
     declare_enable_camera = DeclareLaunchArgument(
@@ -252,18 +261,25 @@ def generate_launch_description():
         condition=LaunchConfigurationNotEquals('victim_model_path', ''),
         launch_arguments={
             'model_path': LaunchConfiguration('victim_model_path'),
+            'params_file': LaunchConfiguration('yolo_params_file'),
             'use_sim_time': LaunchConfiguration('use_sim_time'),
         }.items(),
+    )
+    aruco_reader_launch = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(os.path.join(pkg_vision, 'launch', 'aruco_reader.launch.py')),
+        condition=IfCondition(LaunchConfiguration('enable_aruco')),
     )
 
     return LaunchDescription([
         SetEnvironmentVariable('RCUTILS_LOGGING_BUFFERED_STREAM', '1'),
         declare_mock_hardware,
         declare_enable_qr,
+        declare_enable_aruco,
         declare_qr_backend,
         declare_color_profile,
         declare_depth_profile,
         declare_victim_model,
+        declare_yolo_params,
         declare_enable_camera,
         declare_enable_motors,
         declare_enable_lidar,
@@ -290,6 +306,6 @@ def generate_launch_description():
         navigation_launch,
         brain_node,
         qr_reader_launch,
+        aruco_reader_launch,
         victim_yolo_launch,
     ])
-

@@ -120,6 +120,21 @@ def test_qr_before_figure_does_not_complete_search(sm):
     assert sm.victim_found and sm.state == MissionState.SEARCHING_VICTIM
 
 
+def test_victim_requires_requested_movable_object_first(sm):
+    sm.state = MissionState.SEARCHING_VICTIM
+    sm.command_interpretation.local_object_id = 'tanker_truck'
+    sm.evacuation.observe(observation(sm, stamp=95.), 95.)
+    assert not sm.victim_found
+    assert not sm.evacuation.landmark_confirmed
+    sm.evacuation.observe(observation(sm, 'tanker_truck', stamp=100.), 100.)
+    assert sm.evacuation.movable_object is not None
+    assert sm.evacuation.landmark_confirmed
+    assert sm.current_waypoint.name.startswith('tanker_truck_')
+    sm.state = MissionState.SEARCHING_VICTIM
+    sm.evacuation.observe(observation(sm, stamp=100.1), 100.1)
+    assert sm.victim_found
+
+
 def test_dynamic_object_requires_subsequent_victim_frame(sm):
     sm.state = MissionState.SEARCHING_VICTIM
     sm.command_interpretation.local_object_id = 'tanker_truck'
@@ -131,6 +146,7 @@ def test_dynamic_object_requires_subsequent_victim_frame(sm):
     # A new frame near the confirmed object is required.
     sm.evacuation.observe(observation(sm, label='tanker_truck', position=(2.3, .5, .1), stamp=100.2), 100.2)
     assert sm.evacuation.landmark_confirmed
+    assert sm.evacuation.movable_object is not None
     assert not sm.victim_found
     sm.evacuation.observe(observation(sm, label='victim', position=(2.1, .5, .1), stamp=100.3), 100.3)
     assert sm.victim_found
@@ -281,6 +297,15 @@ def test_optional_qualifier_is_still_recorded_in_protocol(sm):
     found(sm)
     assert sm.victim_found
     assert 'tanker_truck' in sm.evacuation.observations
+    assert sm.evacuation.protocol()['movable_object_confirmed']
+
+
+def test_victim_far_from_confirmed_movable_is_ignored(sm):
+    sm.command_interpretation.local_object_id = 'tanker_truck'
+    sm.state = MissionState.SEARCHING_VICTIM
+    sm.evacuation.observe(observation(sm, 'tanker_truck'), 100)
+    sm.evacuation.observe(observation(sm, 'victim', (3.8, 3.8, .1), stamp=100.1), 100.1)
+    assert not sm.victim_found
 
 
 def test_pre_read_qr_2s_old_is_accepted_after_full_5s_hold(sm):

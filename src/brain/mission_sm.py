@@ -481,6 +481,9 @@ class MissionStateMachine:
         self.route_index = 0
         self.nav_waypoint = None
         self.person_detector_status: str = "unknown"
+        self.detector_classes: set[str] = set()
+        self.detector_classes_ready: bool = False
+        self.detector_classes_at: float = 0.0
         self.victim_detected: bool = False
         self.latest_victim_image_bytes: Optional[bytes] = None
         self.latest_victim_image_b64: Optional[str] = None
@@ -794,6 +797,13 @@ class MissionStateMachine:
                         self.command_interpretation.source != 'llm'):
                     self._log("ERROR", "Нужны проверенная карта и ответ локальной LLM")
                     return
+                movable_id = self.command_interpretation.local_object_id
+                if movable_id and (not self.detector_classes_ready or
+                                   time.monotonic() - self.detector_classes_at > 2.0 or
+                                   movable_id not in self.detector_classes):
+                    self._log('ERROR', f'YOLO не готова распознавать {movable_id}; '
+                              'проверьте модель и свежие кадры до старта')
+                    return
             self.evacuation.begin()
 
             self.mission_start_time = time.time()
@@ -940,6 +950,12 @@ class MissionStateMachine:
     def _landmark_bearing(self) -> float:
         """Aim from the actual arrival pose to the semantic landmark's centre."""
         from brain.llm_client import load_arena
+        movable = getattr(self.evacuation, 'movable_object', None)
+        if movable is not None:
+            dx = movable.position[0] - self.robot_x
+            dy = movable.position[1] - self.robot_y
+            if math.hypot(dx, dy) > 1e-6:
+                return math.atan2(dy, dx)
         if (getattr(self.ros_node, 'bridge_reference', None) and self.current_waypoint
                 and self.current_waypoint.cell == (4, 4)):
             return self.current_waypoint.yaw
@@ -1046,10 +1062,15 @@ class MissionStateMachine:
             # QR не обнаружен — переход к следующему шагу осмотра
             self.spin_step += 1
             if self.spin_step >= len(self.SCAN_OFFSETS):
+                looking_for_object = (self.command_interpretation and
+                                      self.command_interpretation.local_object_id and
+                                      self.evacuation.movable_object is None)
+                missing = ('Перемещаемый объект не обнаружен' if looking_for_object
+                           else 'Фигурка не обнаружена')
                 self._log(
                     "VISION",
                     f"В ячейке [{self.current_waypoint_idx + 1}/{total_wp}] "
-                    f"({self.current_waypoint.name}) Фигурка не обнаружена в секторе 90° к ориентиру."
+                    f"({self.current_waypoint.name}) {missing} в секторе 90°."
                 )
                 if self.current_waypoint_idx + 1 < len(self.waypoints_queue):
                     self._next_inspection()
@@ -1412,6 +1433,7 @@ class MissionROSNode:
                 self.navigation = MissionNavigation(self)
                 self.node.create_subscription(RosString, '/vision/observations', self._observation_callback, 10)
                 self.node.create_subscription(RosString, '/vision/person_detector/status', self._person_detector_status_callback, 10)
+                self.node.create_subscription(RosString, '/vision/detector/classes', self._detector_classes_callback, 10)
                 self.node.create_subscription(RosString, '/terrain/status', self._terrain_status_callback, 10)
                 self.protocol_pub = self.node.create_publisher(RosString, '/mission/protocol', 10)
                 self.attempt_pub = self.node.create_publisher(RosString, '/mission/attempt_id', 10)
@@ -1479,6 +1501,19 @@ class MissionROSNode:
                 self.sm.person_detector_status = status
                 level = 'VISION' if status == 'ready' else 'WARN'
                 self.sm._log(level, f'Статус детектора пострадавшего: {status}')
+
+    def _detector_classes_callback(self, msg: Any) -> None:
+        try:
+            data = json.loads(msg.data)
+            classes = data.get('classes', [])
+            if not isinstance(classes, list) or not all(isinstance(item, str) for item in classes):
+                return
+            with self.sm.lock:
+                self.sm.detector_classes = set(classes)
+                self.sm.detector_classes_ready = data.get('ready') is True
+                self.sm.detector_classes_at = time.monotonic()
+        except (ValueError, TypeError, AttributeError):
+            pass
 
     def _observation_callback(self, msg: Any) -> None:
         try:
@@ -2109,6 +2144,17 @@ STATE_COLORS = {
     MissionState.PAUSED: "bg-orange-500 text-black",
 }
 
+MOVABLE_OBJECT_NAMES_RU = {
+    'car_jam': 'автомобильный затор',
+    'debris_pvc': 'обломки здания',
+    'tanker_truck': 'бензовоз',
+    'fallen_tree': 'упавшее дерево',
+    'trash_bin': 'мусорный бак',
+    'bus_stop': 'автобусная остановка',
+    'victim': 'пострадавший',
+    'qr_stand': 'стойка с QR-кодом',
+}
+
 
 def build_judge_dashboard(sm: MissionStateMachine):
     """Создание интерфейса NiceGUI без баллов и видеопотока."""
@@ -2143,10 +2189,17 @@ def build_judge_dashboard(sm: MissionStateMachine):
         with ui.card().classes("w-full"):
             ui.label('Подтверждения попытки')
             attempt_summary = ui.label('Подготовка')
-            object_caption = ui.label('Динамический ориентир — ожидание')
-            object_evidence = ui.image().classes('max-w-sm')
-            ui.label('Пострадавший')
             victim_evidence = ui.image().classes('max-w-sm')
+
+        # Судьи видят отдельно смысл задания от LLM и визуальное подтверждение YOLO.
+        with ui.card().classes("w-full bg-slate-800/80 border border-slate-700 rounded-xl p-4 shadow-lg"):
+            with ui.row().classes("w-full justify-between items-center"):
+                ui.label('Перемещаемый объект: задание и подтверждение').classes('text-base font-semibold text-slate-100')
+                movable_status_badge = ui.badge('Ожидание задания', color='gray-600')
+            movable_llm_label = ui.label('LLM: перемещаемый объект пока не указан').classes('text-sm text-blue-300')
+            movable_yolo_label = ui.label('YOLO: подтверждённого наблюдения нет').classes('text-sm text-slate-300')
+            movable_evidence = ui.image().classes('w-full max-w-sm max-h-64 object-contain rounded-lg border border-slate-700 bg-slate-950')
+            movable_evidence.visible = False
 
         # 0. ПАНЕЛЬ УПРАВЛЕНИЯ БОРТОВЫМ СТЕКОМ (system.launch.py)
         with ui.card().classes("w-full bg-slate-800/80 border border-slate-700 rounded-xl p-4 shadow-lg"):
@@ -2255,6 +2308,7 @@ def build_judge_dashboard(sm: MissionStateMachine):
                         sm.set_task_description(text)
                         llm_parse_btn.props("loading")
                         sm.streaming_tokens = "Инициализация Qwen 3.5 9B и получение токенов...\n"
+                        requesting_client = ui.context.client
                         first_chunk = [True]
 
                         def on_token_cb(token: str):
@@ -2267,13 +2321,15 @@ def build_judge_dashboard(sm: MissionStateMachine):
                         def _worker():
                             try:
                                 interp = sm.parse_task_with_llm(on_token=on_token_cb)
-                                ui.notify(
-                                    f"Задание успешно распознано ({interp.source}, токенов: {interp.token_count})! "
-                                    f"Нажмите «2. СТАРТ МИССИИ» для начала движения.",
-                                    type="positive"
-                                )
+                                with requesting_client:
+                                    ui.notify(
+                                        f"Задание успешно распознано ({interp.source}, токенов: {interp.token_count})! "
+                                        f"Нажмите «2. СТАРТ МИССИИ» для начала движения.",
+                                        type="positive"
+                                    )
                             except Exception as ex:
-                                ui.notify(f"Ошибка LLM: {ex}", type="negative")
+                                with requesting_client:
+                                    ui.notify(f"Ошибка LLM: {ex}", type="negative")
                             finally:
                                 llm_parse_btn.props(remove="loading")
 
@@ -2769,10 +2825,10 @@ def build_judge_dashboard(sm: MissionStateMachine):
     # ------------------------------------------------------------------------
     last_rendered_log_count = 0
     last_victim_image = None
-    last_object = None
+    last_movable_image = None
 
     def update_dashboard():
-        nonlocal last_rendered_log_count, last_victim_image, last_object
+        nonlocal last_rendered_log_count, last_victim_image, last_movable_image
 
         evidence = sm.evacuation.protocol()
         attempt_summary.text = (
@@ -2780,21 +2836,58 @@ def build_judge_dashboard(sm: MissionStateMachine):
             f"стоянка {evidence['standing_seconds']:.1f} с · "
             f"этап {evidence['last_stage']} · итог {evidence['outcome'] or 'выполняется'}"
         )
-        local_id = getattr(sm.command_interpretation, 'local_object_id', None)
-        obj = sm.evacuation.target_object if local_id else None
-        name = target_details(local_id).get('name_ru', local_id) if local_id else '—'
-        object_caption.text = (f'{name} · подтверждён · {obj.confidence:.0%} · '
-                               f'map ({obj.position[0]:.2f}, {obj.position[1]:.2f})'
-                               if obj else f'Динамический ориентир: {name} · ожидание')
-        if obj is not last_object:
-            object_evidence.set_source('data:image/jpeg;base64,' + obj.image_jpeg_b64 if obj else '')
-            last_object = obj
         if sm.evacuation.victim is None and last_victim_image is not None:
             last_victim_image = None
             victim_evidence.set_source('')
         if sm.evacuation.victim and last_victim_image != sm.evacuation.victim.image_jpeg_b64:
             last_victim_image = sm.evacuation.victim.image_jpeg_b64
             victim_evidence.set_source('data:image/jpeg;base64,' + sm.evacuation.victim.image_jpeg_b64)
+
+        interpretation = sm.command_interpretation
+        requested_object = getattr(interpretation, 'local_object_id', None)
+        movable_observation = getattr(sm.evacuation, 'movable_object', None)
+        if requested_object:
+            object_name = MOVABLE_OBJECT_NAMES_RU.get(requested_object, requested_object)
+            landmark_id = interpretation.target_landmark_id
+            landmark_name = target_details(landmark_id).get('name_ru', landmark_id)
+            movable_llm_label.text = (
+                f'LLM интерпретировала задание: искать «{object_name}» [{requested_object}] '
+                f'рядом с ориентиром «{landmark_name}» [{landmark_id}]'
+            )
+            if movable_observation is None:
+                movable_status_badge.text = 'Поиск YOLO'
+                movable_status_badge.classes(replace='bg-amber-600 text-white')
+            else:
+                movable_status_badge.text = 'Объект подтверждён'
+                movable_status_badge.classes(replace='bg-emerald-600 text-white')
+        else:
+            movable_llm_label.text = 'LLM: перемещаемый объект в задании не указан'
+            movable_status_badge.text = 'Без перемещаемого объекта'
+            movable_status_badge.classes(replace='bg-slate-600 text-white')
+
+        if movable_observation is not None:
+            label = movable_observation.label
+            name_ru = MOVABLE_OBJECT_NAMES_RU.get(label, label)
+            x, y, _ = movable_observation.position
+            cell = (math.floor(x / ARENA_CELL_SIZE), math.floor(y / ARENA_CELL_SIZE))
+            movable_yolo_label.text = (
+                f'YOLO распознала «{name_ru}» [{label}], уверенность '
+                f'{movable_observation.confidence:.0%}, ячейка {cell}, '
+                f'координаты X={x:.2f} м, Y={y:.2f} м'
+            )
+            if last_movable_image != movable_observation.image_jpeg_b64:
+                last_movable_image = movable_observation.image_jpeg_b64
+                movable_evidence.set_source('data:image/jpeg;base64,' + last_movable_image)
+            movable_evidence.visible = True
+        else:
+            movable_yolo_label.text = (
+                'YOLO: подтверждённого наблюдения нет. После обнаружения объекта '
+                'маршрут поиска пострадавшего перестроится вокруг его координат.'
+            )
+            if last_movable_image is not None:
+                last_movable_image = None
+                movable_evidence.set_source('')
+            movable_evidence.visible = False
 
         # 1. Бейдж состояния
         st = sm.state

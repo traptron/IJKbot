@@ -3,9 +3,9 @@
 
 from __future__ import annotations
 
-import json
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+import json
 from math import isfinite
 from time import monotonic
 from typing import Any
@@ -104,6 +104,8 @@ class VictimYoloNode(Node):
             ('extrinsics_topic', '/camera/extrinsics/depth_to_color'),
             ('attempt_id_topic', '/mission/attempt_id'),
             ('observations_topic', '/vision/observations'),
+            ('elements_topic', '/vision/elements/detections'),
+            ('display_group', 'all'),
             ('victim_snapshot_topic', '/vision/victim/image/compressed'),
         ])
         params = {p.name: p.value for p in declared}
@@ -136,7 +138,7 @@ class VictimYoloNode(Node):
             model_path = str(params['model_path'])
             if backend == 'auto' and not model_path:
                 backend = 'mock'
-                self.get_logger().error('No victim model configured: detection unavailable (mock only)')
+                self.get_logger().error('No YOLO model configured: detection unavailable (mock only)')
             detector = YoloDetector(
                 model_path=model_path,
                 backend=backend,
@@ -175,6 +177,7 @@ class VictimYoloNode(Node):
         self._next_process_at: float = 0.0
         self._last_publish_at: float = -1e9
         self._last_publish_attempt: str = ''
+        self._last_object_publish: dict[str, tuple[str, float]] = {}
 
         self._tf_buffer = Buffer(node=self) if Buffer is not None else None
         self._tf_listener = (
@@ -185,8 +188,14 @@ class VictimYoloNode(Node):
         )
 
         self._obs_pub = self.create_publisher(String, str(params['observations_topic']), 10)
+        self._elements_pub = self.create_publisher(String, str(params['elements_topic']), 10)
         self._target_pub = self.create_publisher(String, '/vision/targets', 10)
         self._health_pub = self.create_publisher(String, '/vision/person_detector/status', 10)
+        self._classes_pub = self.create_publisher(
+            String, '/vision/detector/classes',
+            QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                       durability=DurabilityPolicy.TRANSIENT_LOCAL),
+        )
         self._snap_pub = self.create_publisher(CompressedImage, str(params['victim_snapshot_topic']), 10)
 
         sensor_qos = QoSProfile(
@@ -223,6 +232,7 @@ class VictimYoloNode(Node):
             self._attempt_id = new_id
             # Reset the temporal filter between worker jobs, never during inference.
             self._last_publish_at = -1e9
+            self._last_object_publish.clear()
 
     def _on_color_info(self, msg: CameraInfo) -> None:
         try:
@@ -289,7 +299,7 @@ class VictimYoloNode(Node):
         stamp: Any,
     ) -> tuple[float, float, float] | None:
         if self._tf_buffer is None:
-            self.get_logger().warning('TF2 buffer unavailable; cannot transform victim pose to map', throttle_duration_sec=5.0)
+            self.get_logger().warning('TF2 buffer unavailable; cannot transform YOLO pose to map', throttle_duration_sec=5.0)
             return None
         if not color_frame:
             self.get_logger().warning('Color image header.frame_id is empty; skipping TF transform', throttle_duration_sec=5.0)
@@ -322,6 +332,10 @@ class VictimYoloNode(Node):
         else:
             status = 'ready'
         self._health_pub.publish(String(data=status))
+        self._classes_pub.publish(String(data=json.dumps({
+            'ready': status == 'ready',
+            'classes': sorted(set(self._pipeline.detector.class_names.values())),
+        })))
 
     def _fresh_stamp(self, stamp_sec: float) -> bool:
         age = self.get_clock().now().nanoseconds * 1e-9 - stamp_sec
@@ -339,7 +353,7 @@ class VictimYoloNode(Node):
                 self._inference_error = ''
             except Exception as exc:
                 self._inference_error = str(exc) or type(exc).__name__
-                self._pipeline.victim_filter.reset()
+                self._pipeline.reset_filters()
                 self.get_logger().error(f'Victim inference failed: {exc}', throttle_duration_sec=5.0)
                 processed = None
             if (processed is not None and attempt_id == self._attempt_id
@@ -349,7 +363,7 @@ class VictimYoloNode(Node):
                 bgr, result = processed
                 self._publish_result(color_msg, bgr, result, attempt_id)
             else:
-                self._pipeline.victim_filter.reset()
+                self._pipeline.reset_filters()
 
         now = monotonic()
         if now < self._next_process_at or self._latest_color is None:
@@ -364,7 +378,7 @@ class VictimYoloNode(Node):
             self.get_logger().warning('Waiting for color CameraInfo...', throttle_duration_sec=5.0)
             return
         if self._filter_attempt_id != self._attempt_id:
-            self._pipeline.victim_filter.reset()
+            self._pipeline.reset_filters()
             self._filter_attempt_id = self._attempt_id
         self._inference_metadata = color_msg, self._attempt_id, now
         self._inference_future = self._executor.submit(
@@ -422,6 +436,52 @@ class VictimYoloNode(Node):
         return bgr, result
 
     def _publish_result(self, color_msg, bgr, result, attempt_id: str) -> None:
+        display_group = str(self.get_parameter('display_group').value)
+        if display_group not in ('all', 'evacuation', 'ice'):
+            display_group = 'all'
+        all_detections = []
+        for detection in result.all_detections:
+            group = ('ice' if detection.label in {
+                'wolf', 'reindeer', 'valve_A', 'valve_BE', 'valve_VE',
+                'gauge', 'gauge_needle', 'gauge_red', 'gauge_middle', 'gauge_green',
+            } else 'evacuation')
+            all_detections.append({
+                'class_id': detection.class_id,
+                'label': detection.label,
+                'group': group,
+                'confidence': round(detection.confidence, 4),
+                'bbox_xyxy': list(detection.bbox_xyxy),
+            })
+        self._elements_pub.publish(String(data=json.dumps({
+            'stamp': _stamp_to_sec(color_msg.header.stamp),
+            'frame_id': color_msg.header.frame_id,
+            'display_group': display_group,
+            'all_detections': all_detections,
+            'displayed_detections': [d for d in all_detections
+                                     if display_group == 'all' or d['group'] == display_group],
+        }, ensure_ascii=False)))
+        for confirmed in result.confirmed_objects:
+            label = confirmed.detection.label
+            previous_attempt, previous_at = self._last_object_publish.get(label, ('', -1e9))
+            now = monotonic()
+            if attempt_id == previous_attempt and now - previous_at < self._publish_cooldown:
+                continue
+            try:
+                output = self._pipeline.build_object_outputs(
+                    bgr, result, confirmed, attempt_id=attempt_id,
+                )
+            except ValueError as exc:
+                self.get_logger().warning(f'{label} evidence skipped: {exc}', throttle_duration_sec=5.0)
+                continue
+            if output.observation_json is not None:
+                self._obs_pub.publish(String(data=output.observation_json))
+                xyz = confirmed.position_map
+                self.get_logger().info(
+                    f'CONFIRMED {label} map=({xyz[0]:.2f}, {xyz[1]:.2f}, {xyz[2]:.2f}) '
+                    f'conf={confirmed.detection.confidence:.2f} attempt={attempt_id}'
+                )
+            self._last_object_publish[label] = attempt_id, now
+
         map_xyz = result.confirmed_map_xyz
         if map_xyz is None or result.best_victim is None:
             return

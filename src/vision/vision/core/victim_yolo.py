@@ -25,6 +25,25 @@ from .depth_3d import (
 
 VICTIM_CLASS_ID = 0
 CLASS_NAMES = {VICTIM_CLASS_ID: 'victim'}
+MOVABLE_LABELS = frozenset({
+    'car_jam', 'debris_pvc', 'tanker_truck', 'fallen_tree',
+    'trash_bin', 'bus_stop', 'qr_stand',
+})
+ICE_LABELS = frozenset({
+    'wolf', 'reindeer', 'valve_A', 'valve_BE', 'valve_VE',
+    'gauge', 'gauge_needle',
+    'gauge_red', 'gauge_middle', 'gauge_green',
+})
+SUPPORTED_LABELS = frozenset({'victim'}) | MOVABLE_LABELS | ICE_LABELS
+LABEL_ALIASES = {
+    'traffic_jam': 'car_jam', 'debris': 'debris_pvc',
+    'building_debris': 'debris_pvc', 'fuel_truck': 'tanker_truck',
+    'fuel_tanker': 'tanker_truck',
+}
+
+
+def canonical_label(label: str) -> str:
+    return LABEL_ALIASES.get(label, label)
 MAX_OBSERVATION_JPEG_BYTES = 2_000_000
 MIN_OBSERVATION_CONFIDENCE = 0.6
 DEFAULT_SNAPSHOT_MAX_WIDTH = 640
@@ -45,11 +64,21 @@ class FrameProcessResult:
     """Output of a single RGB-D detection and map-frame 3D confirmation step."""
 
     stamp_sec: float
+    all_detections: tuple[YoloDetection, ...] = ()
     victim_detections: tuple[YoloDetection, ...] = ()
     best_victim: YoloDetection | None = None
     point_optical: DepthPointResult | None = None
     point_map: tuple[float, float, float] | None = None
     confirmed_map_xyz: tuple[float, float, float] | None = None
+    confirmed_objects: tuple['ConfirmedDetection', ...] = ()
+
+
+@dataclass(frozen=True)
+class ConfirmedDetection:
+    """Temporally confirmed YOLO class at a map-frame 3D position."""
+
+    detection: YoloDetection
+    position_map: tuple[float, float, float]
 
 
 @dataclass(frozen=True)
@@ -289,25 +318,32 @@ def _decode_yolo_output(
     iou_threshold: float,
     class_names: dict[int, str],
 ) -> list[YoloDetection]:
-    """Decode a single-class raw head or scored boxes from an export with built-in NMS."""
+    """Decode YOLO11 raw class scores or scored boxes with built-in NMS."""
     arr = np.asarray(output, dtype=np.float32)
     if arr.ndim == 3 and arr.shape[0] == 1:
         arr = arr[0]
     if arr.ndim != 2:
         return []
 
-    # Prefer the standard channels-first YOLO11 layout for ambiguous shapes.
-    if arr.shape[0] == 5:
+    # Raw YOLO11 exports normally use channels-first [4 + classes, anchors].
+    expected_channels = 4 + len(class_names)
+    transposed_raw = (arr.shape[0] == expected_channels
+                      and (expected_channels != 6 or arr.shape[1] > 6))
+    if transposed_raw:
         arr = arr.T
-    if arr.shape[1] not in (5, 6):
+    if arr.shape[1] != expected_channels and arr.shape[1] != 6:
         return []
-
-    raw_head = arr.shape[1] == 5
-    scores = arr[:, 4]
-    mask = (scores >= conf_threshold) & (scores <= 1.0) & np.isfinite(arr[:, :4]).all(axis=1)
-    if not raw_head:
-        mask &= arr[:, 5] == VICTIM_CLASS_ID
-    boxes, scores = arr[mask, :4], scores[mask]
+    raw_head = arr.shape[1] != 6 or (transposed_raw and len(class_names) == 2)
+    if raw_head:
+        class_ids = np.argmax(arr[:, 4:], axis=1)
+        scores = arr[np.arange(len(arr)), 4 + class_ids]
+    else:
+        scores = arr[:, 4]
+        class_ids = arr[:, 5].astype(np.int32)
+    mask = ((scores >= conf_threshold) & (scores <= 1.0)
+            & np.isfinite(arr[:, :4]).all(axis=1)
+            & np.isin(class_ids, list(class_names)))
+    boxes, scores, class_ids = arr[mask, :4], scores[mask], class_ids[mask]
     if raw_head:
         half_size = boxes[:, 2:] / 2.0
         boxes = np.column_stack((boxes[:, :2] - half_size, boxes[:, :2] + half_size))
@@ -316,15 +352,216 @@ def _decode_yolo_output(
     pad = np.asarray(pad_wh * 2, dtype=np.float32)
     boxes = np.clip((boxes - pad) / scale, 0.0, np.asarray(img_wh * 2, dtype=np.float32))
     valid = (boxes[:, 2:] > boxes[:, :2]).all(axis=1)
-    boxes, scores = boxes[valid], scores[valid]
-    keep = _nms_xyxy(boxes, scores, iou_threshold) if raw_head else range(len(boxes))
-    label = class_names[VICTIM_CLASS_ID]
+    boxes, scores, class_ids = boxes[valid], scores[valid], class_ids[valid]
+    if raw_head:
+        keep = []
+        for class_id in np.unique(class_ids):
+            indices = np.flatnonzero(class_ids == class_id)
+            keep.extend(int(indices[i]) for i in _nms_xyxy(boxes[indices], scores[indices], iou_threshold))
+    else:
+        keep = range(len(boxes))
 
     detections = []
     for idx in keep:
         x1, y1, x2, y2 = (float(v) for v in boxes[idx])
-        detections.append(YoloDetection(VICTIM_CLASS_ID, label, float(scores[idx]), (x1, y1, x2, y2)))
+        class_id = int(class_ids[idx])
+        detections.append(YoloDetection(class_id, class_names[class_id], float(scores[idx]), (x1, y1, x2, y2)))
     return detections
+
+
+def classify_gauge_needle(
+    bgr_image: np.ndarray,
+    gauge_xyxy: tuple[float, float, float, float],
+    needle_xyxy: tuple[float, float, float, float] | None,
+) -> str | None:
+    """Resolve manometer sector from dial color arcs and detected black needle geometry."""
+    if needle_xyxy is None or bgr_image.ndim != 3 or bgr_image.shape[2] != 3:
+        return None
+    img_h, img_w = bgr_image.shape[:2]
+    gx1 = max(0, int(round(gauge_xyxy[0])))
+    gy1 = max(0, int(round(gauge_xyxy[1])))
+    gx2 = min(img_w, int(round(gauge_xyxy[2])))
+    gy2 = min(img_h, int(round(gauge_xyxy[3])))
+    cw = gx2 - gx1
+    ch = gy2 - gy1
+    if cw < 8 or ch < 8:
+        return None
+
+    import cv2
+
+    lx1 = max(0, int(np.floor(needle_xyxy[0] - gx1)))
+    ly1 = max(0, int(np.floor(needle_xyxy[1] - gy1)))
+    lx2 = min(cw, int(np.ceil(needle_xyxy[2] - gx1)))
+    ly2 = min(ch, int(np.ceil(needle_xyxy[3] - gy1)))
+    if lx2 - lx1 < 2 or ly2 - ly1 < 2:
+        return None
+
+    crop = bgr_image[gy1:gy2, gx1:gx2]
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+
+    yy, xx = np.ogrid[:ch, :cw]
+    cx0, cy0 = cw / 2.0, ch / 2.0
+    rad0 = min(cw, ch) * 0.42
+    circle = ((xx - cx0) ** 2 + (yy - cy0) ** 2) <= (rad0 ** 2)
+
+    green_all = circle & (h >= 42) & (h <= 96) & (s > 55) & (v > 35)
+    red_all = circle & ((h < 14) | (h > 164)) & (s > 55) & (v > 35)
+    colored = green_all | red_all
+    if int(colored.sum()) < 5:
+        return None
+
+    arc = colored.astype(np.uint8) * 255
+    k = max(5, int(rad0 * 0.35) | 1)
+    arc = cv2.morphologyEx(arc, cv2.MORPH_CLOSE, np.ones((k, k), np.uint8))
+    ys_arc, xs_arc = np.where(arc > 0)
+    if len(xs_arc) < 3:
+        return None
+    (ox, oy), _ = cv2.minEnclosingCircle(np.column_stack((xs_arc, ys_arc)).astype(np.float32))
+
+    needle_roi = np.zeros((ch, cw), dtype=bool)
+    needle_roi[ly1:ly2, lx1:lx2] = True
+    sub_mask = needle_roi & circle
+    if int(sub_mask.sum()) < 4:
+        return None
+
+    sub_s = s[sub_mask].astype(np.float32)
+    sub_v = v[sub_mask].astype(np.float32)
+    # Score dark pointer ink using V + 0.65*S because deep green can have lower V than red.
+    score = sub_v + 0.65 * sub_s
+    thr = float(np.percentile(score, 12)) + 4.0
+    sub_y, sub_x = np.where(sub_mask)
+    dark = score <= thr
+    pts = np.column_stack((sub_x[dark], sub_y[dark])).astype(np.float32)
+    if len(pts) == 0:
+        return None
+
+    dists = np.hypot(pts[:, 0] - ox, pts[:, 1] - oy)
+    tip_pts = pts[dists >= float(np.percentile(dists, 70))]
+    if len(tip_pts) == 0:
+        return None
+    tx = float(tip_pts[:, 0].mean())
+    ty = float(tip_pts[:, 1].mean())
+
+    tip_rad = max(4.0, rad0 * 0.24)
+    tip_disk = (((xx - tx) ** 2 + (yy - ty) ** 2) <= (tip_rad ** 2)) & circle
+    g_cnt = int((tip_disk & green_all).sum())
+    r_cnt = int((tip_disk & red_all).sum())
+    if g_cnt + r_cnt < 5:
+        return None
+
+    bal = (r_cnt - g_cnt) / float(g_cnt + r_cnt)
+    if bal < -0.25:
+        return 'gauge_green'
+    if bal > 0.28:
+        return 'gauge_red'
+    return 'gauge_middle'
+
+
+def _needle_match_rank(
+    gauge_xyxy: tuple[float, float, float, float],
+    needle_xyxy: tuple[float, float, float, float],
+    needle_conf: float,
+) -> tuple[int, float, float, float] | None:
+    """Score candidate (gauge, gauge_needle) containment; higher tuple is a better match."""
+    gx1, gy1, gx2, gy2 = gauge_xyxy
+    nx1, ny1, nx2, ny2 = needle_xyxy
+    gw = max(1.0, gx2 - gx1)
+    gh = max(1.0, gy2 - gy1)
+    ncx = 0.5 * (nx1 + nx2)
+    ncy = 0.5 * (ny1 + ny2)
+    pad_x = gw * 0.10
+    pad_y = gh * 0.10
+    if not (gx1 - pad_x <= ncx <= gx2 + pad_x and gy1 - pad_y <= ncy <= gy2 + pad_y):
+        return None
+    ix1, iy1 = max(gx1, nx1), max(gy1, ny1)
+    ix2, iy2 = min(gx2, nx2), min(gy2, ny2)
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    n_area = max(1.0, (nx2 - nx1) * (ny2 - ny1))
+    if inter <= 0.0:
+        return None
+    strict_inside = int(gx1 <= ncx <= gx2 and gy1 <= ncy <= gy2)
+    gcx = 0.5 * (gx1 + gx2)
+    gcy = 0.5 * (gy1 + gy2)
+    norm_dist = ((ncx - gcx) ** 2 + (ncy - gcy) ** 2) / max(1.0, gw * gw + gh * gh)
+    return (strict_inside, inter / n_area, needle_conf, -norm_dist)
+
+
+def _box_iou(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+) -> float:
+    """Compute IoU between two (x1, y1, x2, y2) boxes."""
+    inter = max(0.0, min(a[2], b[2]) - max(a[0], b[0])) * max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(0.0, (a[2] - a[0]) * (a[3] - a[1]))
+    area_b = max(0.0, (b[2] - b[0]) * (b[3] - b[1]))
+    union = area_a + area_b - inter
+    return inter / union if union > 0.0 else 0.0
+
+
+def resolve_gauge_detections(
+    bgr_image: np.ndarray,
+    detections: Sequence[YoloDetection],
+    *,
+    drop_needles: bool = True,
+) -> list[YoloDetection]:
+    """Pair detected gauges with needles to label sectors (`gauge_green`/`gauge_middle`/`gauge_red`)."""
+    if not any(d.label in ('gauge', 'gauge_needle') for d in detections):
+        return list(detections)
+
+    needle_indices = [idx for idx, det in enumerate(detections) if det.label == 'gauge_needle']
+    gauge_indices = [idx for idx, det in enumerate(detections) if det.label == 'gauge']
+    matched_needle_for_gauge: dict[int, int] = {}
+
+    if gauge_indices and needle_indices:
+        candidates: list[tuple[tuple[int, float, float, float], int, int]] = []
+        for g_idx in gauge_indices:
+            for n_idx in needle_indices:
+                rank = _needle_match_rank(
+                    detections[g_idx].bbox_xyxy,
+                    detections[n_idx].bbox_xyxy,
+                    detections[n_idx].confidence,
+                )
+                if rank is not None:
+                    candidates.append((rank, g_idx, n_idx))
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        used_gauges: set[int] = set()
+        used_needles: set[int] = set()
+        for _, g_idx, n_idx in candidates:
+            if g_idx in used_gauges or n_idx in used_needles:
+                continue
+            used_gauges.add(g_idx)
+            used_needles.add(n_idx)
+            matched_needle_for_gauge[g_idx] = n_idx
+
+    resolved_sectors: dict[int, str] = {}
+    resolved_boxes: list[tuple[int, tuple[float, float, float, float]]] = []
+    for g_idx, n_idx in matched_needle_for_gauge.items():
+        sector = classify_gauge_needle(bgr_image, detections[g_idx].bbox_xyxy, detections[n_idx].bbox_xyxy)
+        if sector is not None:
+            resolved_sectors[g_idx] = sector
+            resolved_boxes.append((g_idx, detections[g_idx].bbox_xyxy))
+
+    resolved: list[YoloDetection] = []
+    for idx, det in enumerate(detections):
+        if det.label == 'gauge_needle' and drop_needles:
+            continue
+        if det.label == 'gauge':
+            sector = resolved_sectors.get(idx)
+            if sector is None:
+                # Suppress duplicate shifted gauge proposals on an already-resolved dial.
+                if any(
+                    _box_iou(det.bbox_xyxy, r_box) >= 0.30
+                    and detections[r_idx].confidence >= det.confidence
+                    for r_idx, r_box in resolved_boxes
+                ):
+                    continue
+            else:
+                det = YoloDetection(det.class_id, sector, det.confidence, det.bbox_xyxy)
+        resolved.append(det)
+    return resolved
 
 
 class YoloDetector:
@@ -339,6 +576,7 @@ class YoloDetector:
         iou_threshold: float = 0.45,
         input_size: int = 640,
         class_names: Mapping[int, str] | Sequence[str] | None = None,
+        require_victim: bool = True,
         detector_fn: Callable[[np.ndarray, float], Sequence[YoloDetection]] | None = None,
     ) -> None:
         if not 0.0 < conf_threshold <= 1.0:
@@ -359,10 +597,13 @@ class YoloDetector:
         elif isinstance(class_names, Sequence) and not isinstance(class_names, (str, bytes)):
             names = dict(enumerate(class_names))
         else:
-            raise ValueError("class_names must be empty or specify only class 0 ('victim')")
-        if names and names != CLASS_NAMES:
-            raise ValueError("class_names must be empty or specify only class 0 ('victim')")
-        self.class_names = dict(CLASS_NAMES)
+            raise ValueError('class_names must be a mapping or sequence of labels')
+        if names:
+            if (set(names) != set(range(len(names))) or (require_victim and names.get(0) != 'victim')
+                    or len({canonical_label(v) for v in names.values()}) != len(names)
+                    or not {canonical_label(v) for v in names.values()}.issubset(SUPPORTED_LABELS)):
+                raise ValueError('class_names must start with victim and contain unique supported labels')
+        self.class_names = {k: canonical_label(v) for k, v in names.items()} if names else dict(CLASS_NAMES)
         self._detector_fn = detector_fn
         self.backend = self._resolve_backend(backend, self.model_path, detector_fn)
         self._runtime: Any = None
@@ -441,13 +682,19 @@ class YoloDetector:
         return (engine, engine.create_execution_context(), cuda)
 
     def detect(self, bgr_image: np.ndarray) -> list[YoloDetection]:
-        """Run inference on a (H, W, 3) BGR uint8 image."""
+        """Run inference on a (H, W, 3) BGR uint8 image and resolve gauge sectors."""
+        return resolve_gauge_detections(bgr_image, self._detect_raw(bgr_image))
+
+    def _detect_raw(self, bgr_image: np.ndarray) -> list[YoloDetection]:
+        """Run raw backend inference on a (H, W, 3) BGR uint8 image."""
         if bgr_image.ndim != 3 or bgr_image.shape[2] != 3:
             raise ValueError(f'Expected (H, W, 3) BGR image, got {bgr_image.shape}')
 
         if self._detector_fn is not None:
             raw = self._detector_fn(bgr_image, self.conf_threshold)
-            return [d for d in raw if d.confidence >= self.conf_threshold and d.class_id in self.class_names]
+            return [YoloDetection(d.class_id, self.class_names[d.class_id], d.confidence, d.bbox_xyxy)
+                    for d in raw if self.conf_threshold <= d.confidence <= 1.0
+                    and self.class_names.get(d.class_id) == canonical_label(d.label)]
 
         if self.backend == 'mock':
             return []
@@ -469,7 +716,7 @@ class YoloDetector:
                 for box in boxes:
                     cls_id = int(box.cls[0])
                     conf = float(box.conf[0])
-                    if cls_id != VICTIM_CLASS_ID or not self.conf_threshold <= conf <= 1.0:
+                    if cls_id not in self.class_names or not self.conf_threshold <= conf <= 1.0:
                         continue
                     x1, y1, x2, y2 = (float(v) for v in box.xyxy[0].tolist())
                     detections.append(YoloDetection(cls_id, self.class_names[cls_id], conf, (x1, y1, x2, y2)))
@@ -533,6 +780,7 @@ class VictimObservationPipeline:
     jpeg_max_height: int | None = None
     point_transformer: Callable[[tuple[float, float, float]], tuple[float, float, float] | None] | None = None
     estimate_kwargs: dict[str, Any] = field(default_factory=dict)
+    object_filters: dict[str, Victim3DFilter] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not MIN_OBSERVATION_CONFIDENCE <= self.min_observation_confidence <= 1.0:
@@ -541,6 +789,58 @@ class VictimObservationPipeline:
             )
         if not 1 <= self.snapshot_max_width <= DEFAULT_SNAPSHOT_MAX_WIDTH:
             raise ValueError(f'snapshot_max_width must be in [1, {DEFAULT_SNAPSHOT_MAX_WIDTH}]')
+        self.object_filters = {
+            name: Victim3DFilter(
+                confirm_count=self.victim_filter.confirm_count,
+                max_spread_m=self.victim_filter.max_spread_m,
+                max_age_sec=self.victim_filter.max_age_sec,
+            )
+            for name in self.detector.class_names.values() if name in MOVABLE_LABELS
+        }
+
+    def reset_filters(self) -> None:
+        self.victim_filter.reset()
+        for temporal_filter in self.object_filters.values():
+            temporal_filter.reset()
+
+    def _confirm_objects(
+        self,
+        detections: Sequence[YoloDetection],
+        depth_image: np.ndarray | None,
+        color_intrinsics: CameraIntrinsics,
+        depth_intrinsics: CameraIntrinsics | None,
+        extrinsics: Extrinsics | None,
+        monotonic_sec: float,
+        transformer: Callable[[tuple[float, float, float]], tuple[float, float, float] | None] | None,
+    ) -> tuple[ConfirmedDetection, ...]:
+        confirmed: list[ConfirmedDetection] = []
+        for label, temporal_filter in self.object_filters.items():
+            candidates = [d for d in detections if d.label == label
+                          and self.min_observation_confidence <= d.confidence <= 1.0]
+            if not candidates or depth_image is None or depth_intrinsics is None or extrinsics is None:
+                temporal_filter.observe(None, monotonic_sec)
+                continue
+            best = max(candidates, key=lambda d: d.confidence)
+            point = estimate_bbox_3d(
+                best.bbox_xyxy, depth_image, color_intrinsics, depth_intrinsics,
+                extrinsics, depth_scale=self.depth_scale, **self.estimate_kwargs,
+            )
+            if point is None:
+                temporal_filter.observe(None, monotonic_sec)
+                continue
+            if transformer is None:
+                continue
+            try:
+                map_xyz = transformer((point.x, point.y, point.z))
+            except Exception as exc:
+                _LOGGER.warning('point_transformer failed for %s: %s', label, exc)
+                continue
+            if map_xyz is None or len(map_xyz) != 3 or not all(isfinite(v) for v in map_xyz):
+                continue
+            position = temporal_filter.observe(tuple(float(v) for v in map_xyz), monotonic_sec)
+            if position is not None:
+                confirmed.append(ConfirmedDetection(best, position))
+        return tuple(confirmed)
 
     def process_frame(
         self,
@@ -556,6 +856,11 @@ class VictimObservationPipeline:
     ) -> FrameProcessResult:
         """Detect a victim, estimate 3D pose, transform to map, and update Victim3DFilter."""
         detections = self.detector.detect(bgr_image)
+        transformer = point_transformer if point_transformer is not None else self.point_transformer
+        objects = self._confirm_objects(
+            detections, depth_image, color_intrinsics, depth_intrinsics,
+            extrinsics, monotonic_sec, transformer,
+        )
         victims = tuple(
             d for d in detections
             if d.class_id == VICTIM_CLASS_ID and self.min_observation_confidence <= d.confidence <= 1.0
@@ -564,7 +869,9 @@ class VictimObservationPipeline:
             self.victim_filter.observe(None, monotonic_sec)
             return FrameProcessResult(
                 stamp_sec=stamp_sec,
+                all_detections=tuple(detections),
                 victim_detections=victims,
+                confirmed_objects=objects,
             )
 
         best = max(victims, key=lambda d: d.confidence)
@@ -581,11 +888,12 @@ class VictimObservationPipeline:
             self.victim_filter.observe(None, monotonic_sec)
             return FrameProcessResult(
                 stamp_sec=stamp_sec,
+                all_detections=tuple(detections),
                 victim_detections=victims,
                 best_victim=best,
+                confirmed_objects=objects,
             )
 
-        transformer = point_transformer if point_transformer is not None else self.point_transformer
         optical_xyz = (point_3d.x, point_3d.y, point_3d.z)
         transformed = None
         if transformer is not None:
@@ -598,21 +906,58 @@ class VictimObservationPipeline:
             # Skip this frame without losing recent map-frame samples.
             return FrameProcessResult(
                 stamp_sec=stamp_sec,
+                all_detections=tuple(detections),
                 victim_detections=victims,
                 best_victim=best,
                 point_optical=point_3d,
+                confirmed_objects=objects,
             )
         point_map = (float(transformed[0]), float(transformed[1]), float(transformed[2]))
 
         confirmed_map = self.victim_filter.observe(point_map, monotonic_sec)
         return FrameProcessResult(
             stamp_sec=stamp_sec,
+            all_detections=tuple(detections),
             victim_detections=victims,
             best_victim=best,
             point_optical=point_3d,
             point_map=point_map,
             confirmed_map_xyz=confirmed_map,
+            confirmed_objects=objects,
         )
+
+    def build_object_outputs(
+        self, bgr_image: np.ndarray, result: FrameProcessResult,
+        confirmed: ConfirmedDetection, *, attempt_id: str,
+    ) -> ObservationOutputs:
+        """Build evidence for one confirmed movable object using the victim contract."""
+        import json
+
+        evidence_image = bgr_image.copy()
+        try:
+            import cv2
+            x1, y1, x2, y2 = (int(round(value)) for value in confirmed.detection.bbox_xyxy)
+            cv2.rectangle(evidence_image, (x1, y1), (x2, y2), (0, 220, 80), 3)
+            cv2.putText(
+                evidence_image,
+                f'{confirmed.detection.label} {confirmed.detection.confidence:.0%}',
+                (max(0, x1), max(22, y1 - 8)), cv2.FONT_HERSHEY_SIMPLEX,
+                0.8, (0, 220, 80), 2, cv2.LINE_AA,
+            )
+        except ImportError:
+            pass
+        jpeg_bytes = encode_observation_jpeg(
+            evidence_image, snapshot_max_width=self.snapshot_max_width,
+            max_height=self.jpeg_max_height, quality=self.jpeg_quality,
+        )
+        if not attempt_id or not attempt_id.strip():
+            return ObservationOutputs(jpeg_bytes, None, None)
+        payload = build_observation_payload(
+            attempt_id=attempt_id, label=confirmed.detection.label,
+            stamp=result.stamp_sec, position_map=confirmed.position_map,
+            confidence=confirmed.detection.confidence, jpeg_bytes=jpeg_bytes,
+        )
+        return ObservationOutputs(jpeg_bytes, payload, json.dumps(payload, ensure_ascii=False))
 
     def build_outputs(
         self,

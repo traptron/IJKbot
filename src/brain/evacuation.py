@@ -77,6 +77,7 @@ class Evacuation:
         self.home = None
         self.observations: dict[str, Observation] = {}
         self.victim = None
+        self.movable_object: Observation | None = None
         self.selected_cell = None
         self.stationary_since = None
         self.standing_seconds = 0.0
@@ -208,6 +209,9 @@ class Evacuation:
                 py = (cy + 0.5) * cell_size
                 dist = math.hypot(px - tx, py - ty)
                 if 0.32 <= dist <= VICTIM_SEARCH_RADIUS_M:
+                    if (not sm.mock_mode and sm.ros_node and hasattr(sm.ros_node, 'navigation')
+                            and not sm.ros_node.navigation.free(px, py)):
+                        continue
                     yaw = math.atan2(ty - py, tx - px)
                     candidates.append(_make_waypoint(sm, px, py, yaw, (cx, cy), f'{target_obs.label}_search_{cx}_{cy}'))
         if not candidates:
@@ -225,6 +229,7 @@ class Evacuation:
         sm.waypoints_queue = prefix + ordered
         sm.current_waypoint_idx = len(prefix)
         sm.current_waypoint = sm.waypoints_queue[sm.current_waypoint_idx]
+        sm.spin_step, sm.spin_phase, sm.spin_timer = 0, 'ROTATE', 0.0
         sm.state = type(sm.state).NAVIGATING_TO_LANDMARK
         sm._cancel_nav_goal()
         sm._publish_goal_pose(sm.current_waypoint)
@@ -280,6 +285,8 @@ class Evacuation:
             self.observations[obs.label] = obs
             if required_object_id and obs.label == required_object_id and not self.landmark_confirmed:
                 self.target_object = obs
+                if local_object_id and obs.label == local_object_id:
+                    self.movable_object = obs
                 self.landmark_confirmed = True
                 self.last_stage = 'OBJECT_FOUND'
                 sm._log('VISION', f'Целевой объект {required_object_id} подтверждён в ({obs.position[0]:.2f}, {obs.position[1]:.2f})')
@@ -300,7 +307,7 @@ class Evacuation:
                 self._rebuild_search_around_object(obs)
             return
 
-        if not self.landmark_confirmed:
+        if required_object_id and not self.landmark_confirmed:
             if not local_object_id:
                 self.pending_victim = obs
             return
@@ -710,6 +717,7 @@ class Evacuation:
                 'victim': asdict(self.victim) if self.victim else None,
                 'target_object': asdict(self.target_object) if self.target_object else None,
                 'local_objects': {k: asdict(v) for k,v in self.observations.items() if k != 'victim'},
+                'movable_object_confirmed': self.movable_object is not None,
                 'selected_cell': self.selected_cell, 'standing_seconds': self.standing_seconds,
                 'standing_done': self.standing_done, 'outcome': self.outcome,
                 'landmark_confirmed': self.landmark_confirmed,

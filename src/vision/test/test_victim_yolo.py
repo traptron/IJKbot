@@ -41,6 +41,7 @@ from vision.core.victim_yolo import (  # noqa: E402
     depth_to_array,
     encode_observation_jpeg,
     image_to_bgr,
+    resolve_gauge_detections,
     transform_point,
 )
 
@@ -113,6 +114,15 @@ class TestVictimYolo(unittest.TestCase):
         for value in ('victim', ['other'], ['victim', 'other'], {1: 'victim'}):
             with self.subTest(class_names=value), self.assertRaisesRegex(ValueError, 'class_names'):
                 YoloDetector(backend='mock', class_names=value)
+
+    def test_preview_object_model_uses_its_own_class_order(self):
+        names = ['bus_stop', 'fuel_tanker', 'building_debris',
+                 'traffic_jam', 'trash_bin', 'fallen_tree']
+        detector = YoloDetector(backend='mock', class_names=names, require_victim=False)
+        self.assertEqual(detector.class_names, {
+            0: 'bus_stop', 1: 'tanker_truck', 2: 'debris_pvc',
+            3: 'car_jam', 4: 'trash_bin', 5: 'fallen_tree',
+        })
 
     @unittest.skipUnless(find_spec('rclpy'), 'ROS 2 is unavailable')
     def test_ros_node_accepts_empty_and_single_class_yaml_arrays(self):
@@ -206,6 +216,41 @@ class TestVictimYolo(unittest.TestCase):
         MissionROSNode._observation_callback(wrapper, SimpleNamespace(data=outputs.observation_json))
         self.assertTrue(sm.victim_found)
         self.assertEqual(sm.evacuation.victim.position, obs.position)
+
+    def test_movable_yolo_requires_temporal_depth_confirmation_and_emits_evidence(self):
+        from evacuation import Observation
+
+        detections = [YoloDetection(1, 'fuel_truck', 0.84, self.bbox)]
+        detector = YoloDetector(
+            backend='mock', class_names=['victim', 'fuel_truck'],
+            detector_fn=lambda _img, _conf: detections,
+        )
+        self.assertEqual(detector.class_names[1], 'tanker_truck')
+        pipeline = VictimObservationPipeline(
+            detector=detector,
+            victim_filter=Victim3DFilter(confirm_count=3, max_spread_m=0.15, max_age_sec=1.0),
+            point_transformer=lambda _xyz: (2.1, 0.5, 0.1),
+        )
+        for index in range(3):
+            result = pipeline.process_frame(
+                self.bgr_frame, self.depth_frame, self.color_intr, self.depth_intr,
+                self.extrinsics, stamp_sec=100 + index * .2,
+                monotonic_sec=10 + index * .2,
+            )
+            self.assertEqual(len(result.confirmed_objects), 1 if index == 2 else 0)
+            self.assertIsNone(result.confirmed_map_xyz)
+        output = pipeline.build_object_outputs(
+            self.bgr_frame, result, result.confirmed_objects[0], attempt_id='movable-1',
+        )
+        observation = Observation.parse(json.loads(output.observation_json), 'movable-1', 100.6)
+        self.assertEqual(observation.label, 'tanker_truck')
+        self.assertEqual(observation.position, (2.1, 0.5, 0.1))
+        pipeline.reset_filters()
+        result = pipeline.process_frame(
+            self.bgr_frame, self.depth_frame, self.color_intr, self.depth_intr,
+            self.extrinsics, stamp_sec=101, monotonic_sec=11,
+        )
+        self.assertFalse(result.confirmed_objects)
 
     def test_threshold_06_passes_and_059_filtered_and_map_filter_survives_robot_motion(self):
         # Detections with confidence < 0.6 must be ignored even if detector emits them.
@@ -531,6 +576,96 @@ class TestVictimYolo(unittest.TestCase):
 
         self.assertEqual(detector.detect(np.zeros((64, 64, 3), dtype=np.uint8)),
                          [YoloDetection(0, 'victim', .60, (22.0, 20.0, 42.0, 44.0))])
+
+    def test_all_elements_yolo_config_matches_14_needle_classes(self):
+        import yaml
+
+        cfg_path = _VISION_ROOT / 'config' / 'all_elements_yolo.yaml'
+        params = yaml.safe_load(cfg_path.read_text(encoding='utf-8'))['victim_yolo_node']['ros__parameters']
+        class_names = params['class_names']
+        self.assertEqual(len(class_names), 14)
+        self.assertEqual(class_names[:7], [
+            'victim', 'bus_stop', 'fuel_tanker', 'building_debris',
+            'traffic_jam', 'trash_bin', 'fallen_tree',
+        ])
+        self.assertEqual(class_names[7:], [
+            'wolf', 'reindeer', 'valve_A', 'valve_BE', 'valve_VE', 'gauge', 'gauge_needle',
+        ])
+        detector = YoloDetector('model.pt', class_names=class_names)
+        self.assertEqual(detector.class_names[12], 'gauge')
+        self.assertEqual(detector.class_names[13], 'gauge_needle')
+
+    def test_resolve_gauge_detections_classifies_all_sectors_and_handles_rotation(self):
+        import cv2
+
+        def make_gauge_frame(needle_deg: float, rot_deg: float = 0.0) -> tuple[
+            np.ndarray, tuple[float, float, float, float], tuple[float, float, float, float]
+        ]:
+            img = np.full((240, 240, 3), 210, dtype=np.uint8)
+            cx, cy = 120, 120
+            cv2.circle(img, (cx, cy), 68, (250, 250, 250), -1)
+            cv2.circle(img, (cx, cy), 68, (80, 80, 80), 2)
+            # Draw green sector left of middle notch and red sector right of middle notch.
+            cv2.ellipse(img, (cx, cy), (43, 43), rot_deg, 140, 258, (25, 165, 25), 22)
+            cv2.ellipse(img, (cx, cy), (43, 43), rot_deg, 282, 400, (25, 25, 210), 22)
+            rad = math.radians(needle_deg + rot_deg)
+            tx = int(round(cx + 50 * math.cos(rad)))
+            ty = int(round(cy + 50 * math.sin(rad)))
+            cv2.line(img, (cx, cy), (tx, ty), (20, 20, 20), 5)
+            cv2.circle(img, (cx, cy), 5, (20, 20, 20), -1)
+            nx1, ny1 = float(min(cx, tx) - 5), float(min(cy, ty) - 5)
+            nx2, ny2 = float(max(cx, tx) + 5), float(max(cy, ty) + 5)
+            return img, (52.0, 52.0, 188.0, 188.0), (nx1, ny1, nx2, ny2)
+
+        names = [
+            'victim', 'bus_stop', 'fuel_tanker', 'building_debris',
+            'traffic_jam', 'trash_bin', 'fallen_tree',
+            'wolf', 'reindeer', 'valve_A', 'valve_BE', 'valve_VE', 'gauge', 'gauge_needle',
+        ]
+        for needle_deg, rot_deg, expected in (
+            (210.0, 0.0, 'gauge_green'),
+            (270.0, 0.0, 'gauge_middle'),
+            (330.0, 0.0, 'gauge_red'),
+            (210.0, 90.0, 'gauge_green'),
+            (330.0, 90.0, 'gauge_red'),
+        ):
+            img, g_box, n_box = make_gauge_frame(needle_deg, rot_deg)
+            det = YoloDetector(
+                class_names=names,
+                conf_threshold=0.15,
+                detector_fn=lambda _img, _conf, gb=g_box, nb=n_box: [
+                    YoloDetection(12, 'gauge', 0.91, gb),
+                    YoloDetection(13, 'gauge_needle', 0.87, nb),
+                ],
+            )
+            outs = det.detect(img)
+            self.assertEqual([d.label for d in outs], [expected])
+            self.assertEqual(outs[0].class_id, 12)
+
+        # Missing needle keeps unresolved 'gauge' rather than guessing a sector.
+        img_g, g_box, _ = make_gauge_frame(210.0, 0.0)
+        det_no_needle = YoloDetector(
+            class_names=names,
+            conf_threshold=0.15,
+            detector_fn=lambda _img, _conf, gb=g_box: [YoloDetection(12, 'gauge', 0.91, gb)],
+        )
+        self.assertEqual([d.label for d in det_no_needle.detect(img_g)], ['gauge'])
+
+        # Dropping needles is configurable so debug previews can still render raw needle boxes.
+        kept = resolve_gauge_detections(img_g, [
+            YoloDetection(12, 'gauge', 0.91, g_box),
+            YoloDetection(13, 'gauge_needle', 0.87, make_gauge_frame(210.0, 0.0)[2]),
+        ], drop_needles=False)
+        self.assertEqual([d.label for d in kept], ['gauge_green', 'gauge_needle'])
+
+        # Duplicate shifted lower-confidence gauge proposal on same dial is suppressed.
+        shifted_dup = (g_box[0] + 20.0, g_box[1], g_box[2] + 20.0, g_box[3])
+        deduped = resolve_gauge_detections(img_g, [
+            YoloDetection(12, 'gauge', 0.48, shifted_dup),
+            YoloDetection(12, 'gauge', 0.95, g_box),
+            YoloDetection(13, 'gauge_needle', 0.90, make_gauge_frame(210.0, 0.0)[2]),
+        ])
+        self.assertEqual([(d.label, d.confidence) for d in deduped], [('gauge_green', 0.95)])
 
     def test_raw_image_and_depth_buffers_and_observation_jpeg(self):
         # Verify RGB->BGR conversion with padded stride and 16UC1 depth conversion

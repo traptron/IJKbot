@@ -14,7 +14,7 @@ from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import CompressedImage
 from std_msgs.msg import String
 
-from .core.victim_yolo import YoloDetection, YoloDetector, encode_observation_jpeg
+from .core.victim_yolo import YoloDetection, YoloDetector, canonical_label, encode_observation_jpeg
 from .qr_decoder import QrDetection, annotate_qr_image, decode_image
 
 
@@ -48,18 +48,42 @@ class NavigationCamera(Node):
         super().__init__('navigation_camera')
         cv2.setNumThreads(2)
         path = Path(self.declare_parameter('model_path', str(model_path())).value).expanduser()
-        input_size = self.declare_parameter('input_size', 640).value
+        model_input_size = int(self.declare_parameter('model_input_size', 640).value)
+        input_size = int(self.declare_parameter('input_size', 640).value)
+        effective_input_size = model_input_size if model_input_size != 640 else input_size
+        objects_path_value = str(self.declare_parameter('objects_model_path', '').value)
+        objects_input_size = int(self.declare_parameter('objects_input_size', 960).value)
+        object_labels = ['bus_stop', 'fuel_tanker', 'building_debris',
+                         'traffic_jam', 'trash_bin', 'fallen_tree']
         self.detector = None
         if path.is_file():
             backend = 'opencv' if path.suffix.lower() == '.onnx' else 'auto'
             try:
                 self.detector = YoloDetector(path, backend=backend, conf_threshold=.40,
-                                             input_size=int(input_size))
+                                             input_size=effective_input_size)
                 self.get_logger().info(f'Модель YOLO для превью: {path}')
             except ValueError as error:
                 self.get_logger().warning(f'YOLO недоступен, QR остаётся активным: {error}')
         else:
             self.get_logger().warning(f'Модель YOLO отсутствует: {path}. Доступно превью с QR.')
+        self.objects_detector = None
+        self.objects_model_path = objects_path_value
+        self.names = ['victim']
+        if objects_path_value:
+            objects_path = Path(objects_path_value).expanduser()
+            self.names.extend(canonical_label(label) for label in object_labels)
+            if objects_path.is_file():
+                backend = 'opencv' if objects_path.suffix.lower() == '.onnx' else 'auto'
+                try:
+                    self.objects_detector = YoloDetector(
+                        objects_path, backend=backend, conf_threshold=.40,
+                        input_size=objects_input_size, class_names=object_labels,
+                        require_victim=False)
+                    self.get_logger().info(f'Модель объектов для превью: {objects_path}')
+                except ValueError as error:
+                    self.get_logger().warning(f'YOLO объектов недоступен: {error}')
+            else:
+                self.get_logger().warning(f'Модель объектов отсутствует: {objects_path}')
         self.latest: CompressedImage | None = None
         self.model_path = str(path)
         self.status = self.create_publisher(String, '/navigation/camera/yolo_status', 10)
@@ -90,6 +114,14 @@ class NavigationCamera(Node):
                     self.get_logger().warning(f'YOLO недоступен, QR остаётся активным: {error}')
                     self.detector = None
                     error_text = str(error)
+            if self.objects_detector is not None:
+                try:
+                    detections.extend(YoloDetection(d.class_id + 1, d.label, d.confidence, d.bbox_xyxy)
+                                      for d in self.objects_detector.detect(image))
+                except (cv2.error, ImportError, OSError, RuntimeError, ValueError) as error:
+                    self.get_logger().warning(f'YOLO объектов недоступен: {error}')
+                    self.objects_detector = None
+                    error_text = str(error)
             inference_ms = round((perf_counter() - started) * 1000)
             qr = decode_image(image, render_jpeg=False, upscale=False)
             decorated = annotate_frame(image, detections, qr)
@@ -97,11 +129,13 @@ class NavigationCamera(Node):
             self.output.publish(CompressedImage(header=message.header, format='bgr8; jpeg compressed bgr8', data=jpeg))
             height, width = image.shape[:2]
             self.status.publish(String(data=json.dumps({
-                'ready': self.detector is not None,
+                'ready': self.detector is not None and (not self.objects_model_path or self.objects_detector is not None),
                 'model_path': self.model_path,
-                'names': ['victim'],
+                'objects_model_path': self.objects_model_path,
+                'names': self.names,
                 'error': error_text,
                 'inference_ms': inference_ms,
+                'qr': {'text': qr.text, 'corners': qr.corners} if qr is not None else None,
                 'detections': [{
                     'class_id': detection.class_id,
                     'label': detection.label,
